@@ -221,3 +221,94 @@ def test_not_assess_coverage_counts_empty_language() -> None:
     got = sh_build_rsec.assess_coverage(entries)["language"]
     expect = 0.0
     assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("tool_types", "expect"),
+    [
+        (["Command-line tool", "Library"], ["Command-line tool", "Library"]),
+        (["Database portal"], ["Database portal"]),
+        (
+            ["Command-line tool", "command-line tool", " Library "],
+            ["Command-line tool", "Library"],
+        ),
+        ("Web application", ["Web application"]),
+        (["", "  ", "Plug-in", None, 42], ["Plug-in"]),
+    ],
+)
+def test_parse_tool_types_normalises_valid_inputs(
+    tool_types: Any, expect: list[str]
+) -> None:
+    got = sh_build_rsec._parse_tool_types(tool_types)
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    "tool_types",
+    [
+        None,
+        [],
+        "",
+        "   ",
+        ["", "   "],
+        123,
+        {"toolType": "Library"},
+    ],
+)
+def test_not_parse_tool_types_for_missing_or_invalid(tool_types: Any) -> None:
+    got = sh_build_rsec._parse_tool_types(tool_types)
+    assert got == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expect"),
+    [
+        (
+            {
+                "biotoolsID": "salmon",
+                "name": "Salmon",
+                "toolType": ["Command-line tool", "command-line tool"],
+            },
+            ["Command-line tool"],
+        ),
+        (
+            {
+                "biotoolsID": "minimal",
+                "name": "Minimal",
+            },
+            [],
+        ),
+    ],
+)
+def test_parse_biotools_json_includes_tool_type(
+    tmp_path, payload: dict[str, Any], expect: list[str]
+) -> None:
+    json_path = tmp_path / "tool.biotools.json"
+    json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    got = sh_build_rsec.parse_biotools_json(json_path)
+
+    assert got is not None
+    assert got["tool_type"] == expect
+
+
+def test_assess_coverage_counts_nonempty_tool_type() -> None:
+    entries = [
+        {"name": "A", "tool_type": ["Command-line tool"]},
+        {"name": "B", "tool_type": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["tool_type"]
+    expect = 50.0
+    assert got == expect
+
+
+def test_not_assess_coverage_counts_empty_tool_type() -> None:
+    entries = [
+        {"name": "A", "tool_type": []},
+        {"name": "B", "tool_type": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["tool_type"]
+    expect = 0.0
+    assert got == expect

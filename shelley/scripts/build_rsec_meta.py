@@ -205,14 +205,14 @@ def _parse_citation_count(publications: Any) -> int:
     return total
 
 
-def _parse_languages(languages: Any) -> list[str]:
-    """Normalise and case-insensitively deduplicate bio.tools language values."""
-    if not languages:
+def _parse_string_list(values: Any) -> list[str]:
+    """Normalise and case-insensitively deduplicate a string or list of strings."""
+    if not values:
         return []
-    if isinstance(languages, str):
-        items: list[Any] = [languages]
-    elif isinstance(languages, list):
-        items = languages
+    if isinstance(values, str):
+        items: list[Any] = [values]
+    elif isinstance(values, list):
+        items = values
     else:
         return []
 
@@ -229,6 +229,16 @@ def _parse_languages(languages: Any) -> list[str]:
             seen.add(key)
             out.append(cleaned)
     return out
+
+
+def _parse_languages(languages: Any) -> list[str]:
+    """Normalise and case-insensitively deduplicate bio.tools language values."""
+    return _parse_string_list(languages)
+
+
+def _parse_tool_types(tool_types: Any) -> list[str]:
+    """Normalise and case-insensitively deduplicate bio.tools toolType values."""
+    return _parse_string_list(tool_types)
 
 
 def parse_biotools_json(path: Path) -> dict | None:
@@ -261,6 +271,7 @@ def parse_biotools_json(path: Path) -> dict | None:
         "edam-outputs": outputs,
         "citation_count": _parse_citation_count(raw.get("publication")),
         "language": _parse_languages(raw.get("language")),
+        "tool_type": _parse_tool_types(raw.get("toolType")),
     }
 
 
@@ -291,6 +302,7 @@ ASSESSED_FIELDS = [
     "edam-outputs",
     "citation_count",
     "language",
+    "tool_type",
 ]
 
 
