@@ -133,3 +133,91 @@ def test_not_assess_coverage_counts_zero_citation_count() -> None:
     got = sh_build_rsec.assess_coverage(entries)["citation_count"]
     expect = 0.0
     assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("languages", "expect"),
+    [
+        (["R", "C++", "r"], ["R", "C++"]),
+        ([" Python ", "R", "  python  "], ["Python", "R"]),
+        ("Python", ["Python"]),
+        ("  R  ", ["R"]),
+        (["", "   ", "Perl", None, 123], ["Perl"]),
+    ],
+)
+def test_parse_languages_normalises_valid_inputs(
+    languages: Any, expect: list[str]
+) -> None:
+    got = sh_build_rsec._parse_languages(languages)
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    "languages",
+    [
+        None,
+        [],
+        "",
+        "   ",
+        ["", "   "],
+        123,
+        {"language": "R"},
+    ],
+)
+def test_not_parse_languages_for_missing_or_invalid(languages: Any) -> None:
+    got = sh_build_rsec._parse_languages(languages)
+    assert got == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expect"),
+    [
+        (
+            {
+                "biotoolsID": "seurat",
+                "name": "Seurat",
+                "language": ["R", "r"],
+            },
+            ["R"],
+        ),
+        (
+            {
+                "biotoolsID": "minimal",
+                "name": "Minimal",
+            },
+            [],
+        ),
+    ],
+)
+def test_parse_biotools_json_includes_language(
+    tmp_path, payload: dict[str, Any], expect: list[str]
+) -> None:
+    json_path = tmp_path / "tool.biotools.json"
+    json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    got = sh_build_rsec.parse_biotools_json(json_path)
+
+    assert got is not None
+    assert got["language"] == expect
+
+
+def test_assess_coverage_counts_nonempty_language() -> None:
+    entries = [
+        {"name": "A", "language": ["R"]},
+        {"name": "B", "language": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["language"]
+    expect = 50.0
+    assert got == expect
+
+
+def test_not_assess_coverage_counts_empty_language() -> None:
+    entries = [
+        {"name": "A", "language": []},
+        {"name": "B", "language": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["language"]
+    expect = 0.0
+    assert got == expect

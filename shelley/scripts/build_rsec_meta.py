@@ -205,6 +205,32 @@ def _parse_citation_count(publications: Any) -> int:
     return total
 
 
+def _parse_languages(languages: Any) -> list[str]:
+    """Normalise and case-insensitively deduplicate bio.tools language values."""
+    if not languages:
+        return []
+    if isinstance(languages, str):
+        items: list[Any] = [languages]
+    elif isinstance(languages, list):
+        items = languages
+    else:
+        return []
+
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in items:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip()
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
 def parse_biotools_json(path: Path) -> dict | None:
     """Parse one *.biotools.json file into the entry schema; return None to skip."""
     try:
@@ -234,6 +260,7 @@ def parse_biotools_json(path: Path) -> dict | None:
         "edam-inputs": inputs,
         "edam-outputs": outputs,
         "citation_count": _parse_citation_count(raw.get("publication")),
+        "language": _parse_languages(raw.get("language")),
     }
 
 
@@ -263,6 +290,7 @@ ASSESSED_FIELDS = [
     "edam-inputs",
     "edam-outputs",
     "citation_count",
+    "language",
 ]
 
 
