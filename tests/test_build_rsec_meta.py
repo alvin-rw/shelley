@@ -312,3 +312,93 @@ def test_not_assess_coverage_counts_empty_tool_type() -> None:
     got = sh_build_rsec.assess_coverage(entries)["tool_type"]
     expect = 0.0
     assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("collections", "expect"),
+    [
+        (["BioConductor", "CRAN"], ["BioConductor", "CRAN"]),
+        (
+            ["BioConductor", "bioconductor", " Galaxy "],
+            ["BioConductor", "Galaxy"],
+        ),
+        ("BioContainers", ["BioContainers"]),
+        (["", "  ", "CRAN", None, 42], ["CRAN"]),
+    ],
+)
+def test_parse_collections_normalises_valid_inputs(
+    collections: Any, expect: list[str]
+) -> None:
+    got = sh_build_rsec._parse_collections(collections)
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    "collections",
+    [
+        None,
+        [],
+        "",
+        "   ",
+        ["", "   "],
+        123,
+        {"collectionID": "CRAN"},
+    ],
+)
+def test_not_parse_collections_for_missing_or_invalid(collections: Any) -> None:
+    got = sh_build_rsec._parse_collections(collections)
+    assert got == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "expect"),
+    [
+        (
+            {
+                "biotoolsID": "seurat",
+                "name": "Seurat",
+                "collectionID": ["BioConductor", "bioconductor", "CRAN"],
+            },
+            ["BioConductor", "CRAN"],
+        ),
+        (
+            {
+                "biotoolsID": "minimal",
+                "name": "Minimal",
+            },
+            [],
+        ),
+    ],
+)
+def test_parse_biotools_json_includes_collection_id(
+    tmp_path, payload: dict[str, Any], expect: list[str]
+) -> None:
+    json_path = tmp_path / "tool.biotools.json"
+    json_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    got = sh_build_rsec.parse_biotools_json(json_path)
+
+    assert got is not None
+    assert got["collection_id"] == expect
+
+
+def test_assess_coverage_counts_nonempty_collection_id() -> None:
+    entries = [
+        {"name": "A", "collection_id": ["BioConductor"]},
+        {"name": "B", "collection_id": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["collection_id"]
+    expect = 50.0
+    assert got == expect
+
+
+def test_not_assess_coverage_counts_empty_collection_id() -> None:
+    entries = [
+        {"name": "A", "collection_id": []},
+        {"name": "B", "collection_id": []},
+    ]
+
+    got = sh_build_rsec.assess_coverage(entries)["collection_id"]
+    expect = 0.0
+    assert got == expect

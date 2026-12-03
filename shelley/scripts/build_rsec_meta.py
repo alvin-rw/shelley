@@ -241,6 +241,11 @@ def _parse_tool_types(tool_types: Any) -> list[str]:
     return _parse_string_list(tool_types)
 
 
+def _parse_collections(collections: Any) -> list[str]:
+    """Normalise and case-insensitively deduplicate bio.tools collectionID values."""
+    return _parse_string_list(collections)
+
+
 def parse_biotools_json(path: Path) -> dict | None:
     """Parse one *.biotools.json file into the entry schema; return None to skip."""
     try:
@@ -272,6 +277,7 @@ def parse_biotools_json(path: Path) -> dict | None:
         "citation_count": _parse_citation_count(raw.get("publication")),
         "language": _parse_languages(raw.get("language")),
         "tool_type": _parse_tool_types(raw.get("toolType")),
+        "collection_id": _parse_collections(raw.get("collectionID")),
     }
 
 
@@ -303,6 +309,7 @@ ASSESSED_FIELDS = [
     "citation_count",
     "language",
     "tool_type",
+    "collection_id",
 ]
 
 
