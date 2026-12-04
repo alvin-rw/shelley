@@ -1,0 +1,248 @@
+"""Lexical SQLite FTS5 search engine with coordination-weighted BM25 and citation boost.
+
+Uses stdlib ``sqlite3`` only (zero third-party dependencies) against the
+pre-built, read-only ``search_index.db``.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+
+from shelley.utils.constants import STOP_WORDS
+from shelley.utils.globals import DATA_DIR
+
+DEFAULT_DB_PATH = DATA_DIR / "search_index.db"
+
+_ALL_STOP_WORDS: frozenset[str] = frozenset().union(*STOP_WORDS.values())
+_TOKEN_CLEAN_RE = re.compile(r"[^\w\s\-]")
+
+_SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
+    "rnaseq": ("rna seq", "rnaseq", "rna sequencing"),
+    "rna-seq": ("rna seq", "rnaseq", "rna sequencing"),
+    "scrnaseq": ("single cell", "scrnaseq"),
+    "single-cell": ("single cell", "singlecell"),
+    "singlecell": ("single cell", "singlecell"),
+    "bacterial": ("bacterial", "bacteria"),
+    "bacteria": ("bacterial", "bacteria"),
+    "call": ("call", "caller"),
+    "calls": ("call", "caller"),
+    "calling": ("call", "caller"),
+    "caller": ("call", "caller"),
+    "phylogenetics": ("phylogenetics", "phylogeny"),
+    "phylogenetic": ("phylogenetics", "phylogeny"),
+    "phylogeny": ("phylogenetics", "phylogeny"),
+    "phylogenies": ("phylogenetics", "phylogeny"),
+    "annotate": ("annotate", "cell type"),
+    "annotating": ("annotate", "cell type"),
+    "annotation": ("annotate", "cell type"),
+}
+
+_SELECT_COLUMNS = """
+    t.rowid,
+    t.cvmfs_id,
+    t.biotools_id,
+    t.name,
+    t.description,
+    t.homepage,
+    t.license,
+    t.edam_operations,
+    t.edam_topics,
+    t.edam_inputs,
+    t.edam_outputs,
+    t.version_count,
+    t.citation_count,
+    t.latest_mtime
+"""
+
+
+@dataclass(frozen=True)
+class SearchHit:
+    """One ranked or looked-up tool from ``search_index.db``."""
+
+    rowid: int
+    cvmfs_id: str
+    biotools_id: str
+    name: str
+    description: str
+    homepage: str
+    license: str
+    edam_operations: tuple[str, ...]
+    edam_topics: tuple[str, ...]
+    edam_inputs: tuple[str, ...]
+    edam_outputs: tuple[str, ...]
+    version_count: int
+    citation_count: int
+    latest_mtime: float
+    score: float = 0.0
+
+
+def _split_edam(raw: str) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(part for part in raw.split("; ") if part)
+
+
+def _fts_quote(term: str) -> str:
+    cleaned = term.replace('"', "").strip()
+    return f'"{cleaned}"'
+
+
+def normalise_query(query: str) -> list[str]:
+    """Lowercase, strip non-word punctuation (preserving hyphens), and drop stopwords."""
+    cleaned = _TOKEN_CLEAN_RE.sub(" ", query.lower())
+    raw_tokens = [tok.strip("-") for tok in cleaned.split()]
+    raw_tokens = [tok for tok in raw_tokens if tok]
+    if not raw_tokens:
+        return []
+    filtered = [tok for tok in raw_tokens if tok not in _ALL_STOP_WORDS]
+    return filtered if filtered else raw_tokens
+
+
+def build_fts_clauses(tokens: list[str]) -> list[str]:
+    """Convert normalised tokens into syntax-safe, deduplicated FTS5 clauses."""
+    clauses: list[str] = []
+    for token in tokens:
+        if token in _SYNONYM_GROUPS:
+            terms = [_fts_quote(t) for t in _SYNONYM_GROUPS[token]]
+            clauses.append("(" + " OR ".join(terms) + ")")
+        elif "-" in token:
+            parts = [p for p in token.split("-") if p]
+            if len(parts) > 1:
+                spaced = _fts_quote(" ".join(parts))
+                joined = _fts_quote("".join(parts))
+                clauses.append(f"({spaced} OR {joined})")
+            elif parts:
+                clauses.append(_fts_quote(parts[0]))
+        else:
+            clauses.append(_fts_quote(token))
+    return list(dict.fromkeys(clauses))
+
+
+def _row_to_hit(row: sqlite3.Row, score: float = 0.0) -> SearchHit:
+    return SearchHit(
+        rowid=int(row["rowid"]),
+        cvmfs_id=str(row["cvmfs_id"]),
+        biotools_id=str(row["biotools_id"]),
+        name=str(row["name"]),
+        description=str(row["description"]),
+        homepage=str(row["homepage"]),
+        license=str(row["license"]),
+        edam_operations=_split_edam(str(row["edam_operations"])),
+        edam_topics=_split_edam(str(row["edam_topics"])),
+        edam_inputs=_split_edam(str(row["edam_inputs"])),
+        edam_outputs=_split_edam(str(row["edam_outputs"])),
+        version_count=int(row["version_count"]),
+        citation_count=int(row["citation_count"]),
+        latest_mtime=float(row["latest_mtime"]),
+        score=score,
+    )
+
+
+def _name_variants(name: str) -> list[str]:
+    lower = name.strip().lower()
+    if not lower:
+        return []
+    return list(
+        dict.fromkeys([lower, lower.replace("_", "-"), lower.replace("-", "_")])
+    )
+
+
+class SqliteSearchIndex:
+    """Read-only SQLite FTS5 search engine backed by ``search_index.db``."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self._conn: sqlite3.Connection | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._conn is None:
+            uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        """Close the underlying SQLite connection if open."""
+        if self._conn is not None:
+            self._conn.close()
+            self._conn = None
+
+    def meta(self) -> dict[str, str]:
+        """Return all key-value pairs from ``index_meta``."""
+        conn = self._connect()
+        rows = conn.execute("SELECT key, value FROM index_meta").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def search(self, query: str, limit: int | None = 5) -> list[SearchHit]:
+        """Search tools using coordination-weighted FTS5 BM25 + citation tie-breaking."""
+        clauses = build_fts_clauses(normalise_query(query))
+        if not clauses:
+            return []
+
+        conn = self._connect()
+        clause_counts: dict[int, int] = {}
+        for clause in clauses:
+            for (rowid,) in conn.execute(
+                "SELECT rowid FROM tools_fts WHERE tools_fts MATCH ?", (clause,)
+            ):
+                clause_counts[int(rowid)] = clause_counts.get(int(rowid), 0) + 1
+
+        if not clause_counts:
+            return []
+
+        combined_query = " OR ".join(clauses)
+        rows = conn.execute(
+            f"""
+            SELECT
+                {_SELECT_COLUMNS},
+                -bm25(tools_fts, 10.0, 3.0, 4.5, 3.5, 2.0) AS raw_bm25
+            FROM tools_fts
+            JOIN tools t ON t.rowid = tools_fts.rowid
+            WHERE tools_fts MATCH ?
+            """,
+            (combined_query,),
+        ).fetchall()
+
+        if not rows:
+            return []
+
+        raw_scores = [max(0.0, float(r["raw_bm25"] or 0.0)) for r in rows]
+        max_bm25 = max(raw_scores) if raw_scores else 0.0
+        total_clauses = len(clauses)
+
+        hits: list[SearchHit] = []
+        for row, raw_bm25 in zip(rows, raw_scores, strict=True):
+            rowid = int(row["rowid"])
+            matched = clause_counts.get(rowid, 1)
+            coverage = (matched / total_clauses) ** 1.6
+            bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
+            citations = max(0, int(row["citation_count"] or 0))
+            score = coverage * (bm25_norm + 0.07 * math.log10(1 + citations))
+            hits.append(_row_to_hit(row, score=score))
+
+        hits.sort(key=lambda h: (-round(h.score, 6), h.cvmfs_id))
+        return hits[:limit] if limit is not None else hits
+
+    def lookup_tool(self, name: str) -> SearchHit | None:
+        """Look up a tool by ``cvmfs_id``, ``biotools_id``, or ``name_lower``."""
+        variants = _name_variants(name)
+        if not variants:
+            return None
+
+        conn = self._connect()
+        queries = (
+            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE LOWER(t.cvmfs_id) = ? LIMIT 1",
+            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE LOWER(t.biotools_id) = ? LIMIT 1",
+            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE t.name_lower = ? LIMIT 1",
+        )
+        for sql in queries:
+            for variant in variants:
+                row = conn.execute(sql, (variant,)).fetchone()
+                if row is not None:
+                    return _row_to_hit(row)
+        return None

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from shelley.scripts import build_search_index as sh_build_index
+from shelley.search import sqlite_source as sh_sqlite
 
 RSEC_ENTRIES = [
     {
@@ -493,3 +494,195 @@ def test_build_index_sets_world_readable_permissions(built_db: Path) -> None:
     got = built_db.stat().st_mode & 0o777
     expect = 0o644
     assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("query", "expect"),
+    [
+        ("rnaseq", ['("rna seq" OR "rnaseq" OR "rna sequencing")']),
+        ("rna-seq", ['("rna seq" OR "rnaseq" OR "rna sequencing")']),
+        ("scrnaseq", ['("single cell" OR "scrnaseq")']),
+        ("single-cell", ['("single cell" OR "singlecell")']),
+        ("bacterial", ['("bacterial" OR "bacteria")']),
+        ("calling", ['("call" OR "caller")']),
+        ("phylogenetics", ['("phylogenetics" OR "phylogeny")']),
+        ("annotation", ['("annotate" OR "cell type")']),
+        ("short-read", ['("short read" OR "shortread")']),
+        ("fastqc", ['"fastqc"']),
+    ],
+)
+def test_build_fts_clauses_expands_synonyms_and_hyphens(
+    query: str, expect: list[str]
+) -> None:
+    got = sh_sqlite.build_fts_clauses(sh_sqlite.normalise_query(query))
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("query", "expect"),
+    [
+        ("find best tools for variant calling!", ["variant", "calling"]),
+        ("the and of", ["the", "and", "of"]),
+        ("", []),
+        ("!!! ---", []),
+    ],
+)
+def test_normalise_query_strips_stopwords_and_falls_back(
+    query: str, expect: list[str]
+) -> None:
+    got = sh_sqlite.normalise_query(query)
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "rna-seq",
+        "c++",
+        '"unclosed',
+        "NOT",
+        "NEAR",
+        "foo:bar^2*",
+        "the and of",
+    ],
+)
+def test_sqlite_search_handles_fts5_special_characters(
+    built_db: Path, query: str
+) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        got = index.search(query)
+        assert isinstance(got, list)
+    finally:
+        index.close()
+
+
+def test_sqlite_search_ranks_multi_concept_above_single_concept(tmp_path: Path) -> None:
+    rsec_path = tmp_path / "rsec.json.gz"
+    galaxy_path = tmp_path / "galaxy.json.gz"
+    db_path = tmp_path / "search.db"
+
+    rsec_entries = [
+        {
+            "id": "multiqc",
+            "name": "MultiQC",
+            "description": "Aggregate genomics quality control reports",
+            "edam-operations": ["Quality control"],
+            "edam-topics": ["Genomics"],
+            "citation_count": 500,
+        },
+        {
+            "id": "fastp",
+            "name": "fastp",
+            "description": "Ultra-fast FASTQ quality preprocessing",
+            "edam-operations": ["Quality control"],
+            "edam-topics": ["Sequencing"],
+            "citation_count": 20000,
+        },
+    ]
+    galaxy_entries = [
+        {"tool_name": "multiqc", "tag": "1.21--0", "mtime": 1.0},
+        {"tool_name": "fastp", "tag": "0.23.4--0", "mtime": 1.0},
+    ]
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": rsec_entries}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": galaxy_entries}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    index = sh_sqlite.SqliteSearchIndex(db_path)
+    try:
+        got = [hit.cvmfs_id for hit in index.search("genomics quality")]
+        expect = ["multiqc", "fastp"]
+        assert got == expect
+    finally:
+        index.close()
+
+
+def test_sqlite_search_citation_breaks_bm25_ties(tmp_path: Path) -> None:
+    rsec_path = tmp_path / "rsec.json.gz"
+    galaxy_path = tmp_path / "galaxy.json.gz"
+    db_path = tmp_path / "search.db"
+
+    rsec_entries = [
+        {
+            "id": "tool-a",
+            "name": "AlphaAlign",
+            "description": "Sequence alignment utility",
+            "edam-operations": ["Sequence alignment"],
+            "edam-topics": ["Genomics"],
+            "citation_count": 10,
+        },
+        {
+            "id": "tool-b",
+            "name": "BetaAlign",
+            "description": "Sequence alignment utility",
+            "edam-operations": ["Sequence alignment"],
+            "edam-topics": ["Genomics"],
+            "citation_count": 5000,
+        },
+    ]
+    galaxy_entries = [
+        {"tool_name": "tool-a", "tag": "1.0--0", "mtime": 1.0},
+        {"tool_name": "tool-b", "tag": "1.0--0", "mtime": 1.0},
+    ]
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": rsec_entries}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": galaxy_entries}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    index = sh_sqlite.SqliteSearchIndex(db_path)
+    try:
+        got = [hit.cvmfs_id for hit in index.search("sequence alignment")]
+        expect = ["tool-b", "tool-a"]
+        assert got == expect
+    finally:
+        index.close()
+
+
+def test_sqlite_search_is_deterministic_and_respects_limit(built_db: Path) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        runs = [
+            [h.cvmfs_id for h in index.search("rna-seq", limit=5)] for _ in range(10)
+        ]
+        assert all(run == runs[0] for run in runs)
+        assert len(index.search("rna-seq", limit=1)) == 1
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "expect"),
+    [
+        ("r-seurat", "r-seurat"),
+        ("seurat", "r-seurat"),
+        ("SingleR", "bioconductor-singler"),
+        ("integron-finder", "integron_finder"),
+    ],
+)
+def test_lookup_tool_resolves_cvmfs_biotools_name_and_separator(
+    built_db: Path, query: str, expect: str
+) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        got = index.lookup_tool(query)
+        assert got is not None
+        assert got.cvmfs_id == expect
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("query", ["nonexistent-tool", "", "   "])
+def test_not_lookup_tool_finds_unknown(built_db: Path, query: str) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        got = index.lookup_tool(query)
+        assert got is None
+    finally:
+        index.close()
