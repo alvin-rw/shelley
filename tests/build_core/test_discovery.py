@@ -16,6 +16,7 @@ from shelley.galaxy.registry import LocalRegistry
 from shelley.results import TagState
 from shelley.scripts import build_search_index as sh_build_index
 from shelley.search.base import MetadataSource
+from shelley.search.embeddings import HybridSearchEngine
 from shelley.search.sqlite_source import SqliteSearchIndex
 from shelley.tags import Tag
 from shelley.tools.lmod import Lmod
@@ -552,6 +553,13 @@ def test_search_custom_catalogue_filters_index_hits(index, tmp_path):
 
     got = [cid for cid, _ in services.search("alignment", index, cat)]
     expect = ["samtools"]
+    assert got == expect
+
+
+def test_search_accepts_hybrid_engine(index):
+    engine = HybridSearchEngine(lexical=index)
+    got = [cid for cid, _ in services.search("alignment", engine)]
+    expect = ["star", "samtools"]
     assert got == expect
 
 

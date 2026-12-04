@@ -2,12 +2,16 @@
 
 import gzip
 import json
+import sqlite3
+import struct
 import time
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
 from shelley.scripts import build_search_index as sh_build_index
+from shelley.search import embeddings as sh_embeddings
 from shelley.search import sqlite_source as sh_sqlite
 
 BENCHMARK_RSEC = [
@@ -315,3 +319,101 @@ def test_bundled_index_determinism_and_latency() -> None:
         assert elapsed_ms < 50.0
     finally:
         index.close()
+
+
+def test_hybrid_conversational_scrnaseq_recall_with_fake_embedder(
+    tmp_path: Path,
+) -> None:
+    rsec_path = tmp_path / "rsec.json.gz"
+    galaxy_path = tmp_path / "galaxy.json.gz"
+    db_path = tmp_path / "hybrid_bench.db"
+
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": BENCHMARK_RSEC}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": BENCHMARK_GALAXY}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    conn = sqlite3.connect(db_path)
+    scrna_vec = struct.pack("<4e", 1.0, 0.0, 0.0, 0.0)
+    other_vec = struct.pack("<4e", 0.0, 1.0, 0.0, 0.0)
+    for (cvmfs_id,) in conn.execute("SELECT cvmfs_id FROM tools").fetchall():
+        blob = (
+            scrna_vec
+            if cvmfs_id in {"r-seurat", "scanpy", "bioconductor-singler"}
+            else other_vec
+        )
+        conn.execute(
+            "UPDATE tools SET embedding = ? WHERE cvmfs_id = ?", (blob, cvmfs_id)
+        )
+    conn.commit()
+    conn.close()
+
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=db_path,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        got = [
+            h.cvmfs_id
+            for h in engine.search(
+                "what tools are available to cluster and annotate single-cell rnaseq",
+                limit=5,
+            )
+        ]
+        assert engine.last_mode == "hybrid"
+        assert len(set(got) & {"r-seurat", "scanpy", "bioconductor-singler"}) >= 2
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "pool", "min_hits"),
+    [
+        (
+            "align rnaseq reads",
+            {"star", "salmon", "kallisto", "bowtie", "bowtie2", "hisat2"},
+            3,
+        ),
+        (
+            "transcriptomics",
+            {"star", "salmon", "kallisto", "bowtie", "bowtie2", "hisat2"},
+            3,
+        ),
+        (
+            "variant calling",
+            {"gatk4", "bcftools", "freebayes", "clair", "clair3", "deepvariant"},
+            3,
+        ),
+        ("Bacterial assembly", {"flye", "canu", "unicycler", "spades"}, 3),
+        ("assemble a bacterial genome", {"flye", "canu", "unicycler", "spades"}, 3),
+        (
+            "make a phylogenetic tree",
+            {"iqtree", "raxml", "raxml-ng", "beast", "beast2"},
+            2,
+        ),
+        ("phylogenetics", {"iqtree", "raxml", "raxml-ng", "beast", "beast2"}, 2),
+        (
+            "what tools are available to cluster and annotate single-cell rnaseq",
+            {"r-seurat", "scanpy", "bioconductor-singler"},
+            2,
+        ),
+    ],
+)
+def test_bundled_hybrid_recall(query: str, pool: set[str], min_hits: int) -> None:
+    if not sh_embeddings.embeddings_available():
+        pytest.skip("shelley[embeddings] not installed")
+    if not sh_sqlite.DEFAULT_DB_PATH.is_file():
+        pytest.skip("search_index.db not built")
+
+    engine = sh_embeddings.HybridSearchEngine()
+    try:
+        if not engine._load_vectors():
+            pytest.skip("search_index.db has no precomputed embeddings")
+        got = [h.cvmfs_id for h in engine.search(query, limit=5)]
+        assert engine.last_mode == "hybrid"
+        assert len(set(got) & pool) >= min_hits
+    finally:
+        engine.close()

@@ -31,6 +31,7 @@ from .results import (
     VersionRow,
 )
 from .search.base import MetadataSource
+from .search.embeddings import HybridSearchEngine
 from .search.sqlite_source import DEFAULT_DB_PATH, SearchHit, SqliteSearchIndex
 from .tags import Tag, newest_first
 from .utils.perms import apply_build_umask, ensure_shared_layout
@@ -163,16 +164,16 @@ def build_resolved(
 
 # ---------------------------------------------------------------------- find / search
 
-_DEFAULT_INDEX: SqliteSearchIndex | None = None
+_DEFAULT_INDEX: HybridSearchEngine | None = None
 
 
-def get_default_search_index() -> SqliteSearchIndex:
-    """The shared SqliteSearchIndex for DEFAULT_DB_PATH, opened lazily and reused."""
+def get_default_search_index() -> HybridSearchEngine:
+    """The shared HybridSearchEngine for DEFAULT_DB_PATH, opened lazily and reused."""
     global _DEFAULT_INDEX
     if _DEFAULT_INDEX is None or _DEFAULT_INDEX.db_path != DEFAULT_DB_PATH:
         if _DEFAULT_INDEX is not None:
             _DEFAULT_INDEX.close()
-        _DEFAULT_INDEX = SqliteSearchIndex(DEFAULT_DB_PATH)
+        _DEFAULT_INDEX = HybridSearchEngine(db_path=DEFAULT_DB_PATH)
     return _DEFAULT_INDEX
 
 
@@ -202,7 +203,7 @@ def lookup(source: MetadataSource, name: str) -> dict | None:
 def find(
     query: str,
     catalogue: GalaxyCatalogue,
-    source: MetadataSource | SqliteSearchIndex | None = None,
+    source: MetadataSource | SqliteSearchIndex | HybridSearchEngine | None = None,
     verbose: bool = False,
 ) -> FindResult:
     """Metadata, versions and install state for one tool name.
@@ -212,8 +213,12 @@ def find(
     """
     name = re.sub(r"[:/].*$", "", query).strip()
     meta: ToolMeta | None
-    if source is None or isinstance(source, SqliteSearchIndex):
-        index = source if isinstance(source, SqliteSearchIndex) else None
+    if source is None or isinstance(source, (SqliteSearchIndex, HybridSearchEngine)):
+        index: SqliteSearchIndex | HybridSearchEngine | None = (
+            source
+            if isinstance(source, (SqliteSearchIndex, HybridSearchEngine))
+            else None
+        )
         index_ok = True
         hit: SearchHit | None = None
         try:
@@ -266,18 +271,23 @@ def find(
 
 def search(
     query: str,
-    source: MetadataSource | SqliteSearchIndex | None = None,
+    source: MetadataSource | SqliteSearchIndex | HybridSearchEngine | None = None,
     catalogue: GalaxyCatalogue | None = None,
     limit: int | None = 5,
 ) -> list[tuple[str, str]]:
     """(name, description) of the top ``limit`` tools matching ``query``.
 
-    The default path ranks with the pre-built SQLite index and returns installable
+    The default path ranks with the pre-built SQLite index (upgrading to Hybrid
+    RRF when ``shelley[embeddings]`` is installed) and returns installable
     ``cvmfs_id`` names. A custom ``MetadataSource`` is searched on a filtered copy so
     the caller's ``source.entries`` is never mutated.
     """
-    if source is None or isinstance(source, SqliteSearchIndex):
-        index = source if isinstance(source, SqliteSearchIndex) else None
+    if source is None or isinstance(source, (SqliteSearchIndex, HybridSearchEngine)):
+        index: SqliteSearchIndex | HybridSearchEngine | None = (
+            source
+            if isinstance(source, (SqliteSearchIndex, HybridSearchEngine))
+            else None
+        )
         index = index or get_default_search_index()
         if catalogue is None or catalogue.snapshot == DEFAULT_SNAPSHOT:
             hits = index.search(query, limit=limit)

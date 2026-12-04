@@ -2,7 +2,9 @@
 
 import gzip
 import json
+import math
 import sqlite3
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -10,6 +12,7 @@ from typing import Any
 import pytest
 
 from shelley.scripts import build_search_index as sh_build_index
+from shelley.search import embeddings as sh_embeddings
 from shelley.search import sqlite_source as sh_sqlite
 
 RSEC_ENTRIES = [
@@ -782,3 +785,178 @@ def test_not_suggest_matches_unrelated_or_empty_query(
         assert got == ()
     finally:
         index.close()
+
+
+def _write_vector_db(tmp_path: Path) -> Path:
+    rsec_path = tmp_path / "rsec_vec.json.gz"
+    galaxy_path = tmp_path / "galaxy_vec.json.gz"
+    db_path = tmp_path / "search_vec.db"
+
+    rsec_entries = [
+        {
+            "id": "alpha",
+            "name": "Alpha",
+            "description": "RNA-seq alignment tool",
+            "edam-operations": ["Sequence alignment"],
+            "edam-topics": ["RNA-Seq"],
+            "citation_count": 1000,
+        },
+        {
+            "id": "beta",
+            "name": "Beta",
+            "description": "RNA-seq alignment tool",
+            "edam-operations": ["Sequence alignment"],
+            "edam-topics": ["RNA-Seq"],
+            "citation_count": 10,
+        },
+        {
+            "id": "gamma",
+            "name": "Gamma",
+            "description": "Transcriptome explorer",
+            "edam-operations": ["Visualization"],
+            "edam-topics": ["Transcriptomics"],
+            "citation_count": 500,
+        },
+    ]
+    galaxy_entries = [
+        {"tool_name": "alpha", "tag": "1.0--0", "mtime": 1.0},
+        {"tool_name": "beta", "tag": "1.0--0", "mtime": 1.0},
+        {"tool_name": "gamma", "tag": "1.0--0", "mtime": 1.0},
+    ]
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": rsec_entries}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": galaxy_entries}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    vectors = {
+        "alpha": struct.pack("<4e", 0.9, 0.43588989, 0.0, 0.0),
+        "beta": struct.pack("<4e", 0.9, 0.43588989, 0.0, 0.0),
+        "gamma": struct.pack("<4e", 1.0, 0.0, 0.0, 0.0),
+    }
+    conn = sqlite3.connect(db_path)
+    for cvmfs_id, blob in vectors.items():
+        conn.execute(
+            "UPDATE tools SET embedding = ? WHERE cvmfs_id = ?", (blob, cvmfs_id)
+        )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+@pytest.mark.parametrize("with_onnx", [True, False])
+def test_resolve_model_cache_prefers_env_var(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, with_onnx: bool
+) -> None:
+    env_dir = tmp_path / "env_cache"
+    env_dir.mkdir()
+    if with_onnx:
+        (env_dir / "model.onnx").write_bytes(b"onnx")
+    monkeypatch.setenv("SHELLEY_MODEL_CACHE_DIR", str(env_dir))
+
+    got = sh_embeddings.resolve_model_cache(system_dir=tmp_path / "missing_sys")
+    expect = (env_dir, with_onnx)
+    assert got == expect
+
+
+def test_resolve_model_cache_uses_populated_system_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SHELLEY_MODEL_CACHE_DIR", raising=False)
+    sys_dir = tmp_path / "opt_models"
+    (sys_dir / "sub").mkdir(parents=True)
+    (sys_dir / "sub" / "model_optimized.onnx").write_bytes(b"onnx")
+
+    got = sh_embeddings.resolve_model_cache(system_dir=sys_dir)
+    expect = (sys_dir, True)
+    assert got == expect
+
+
+def test_not_resolve_model_cache_uses_unpopulated_system_dir_or_tmp(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SHELLEY_MODEL_CACHE_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    empty_sys = tmp_path / "empty_sys"
+    empty_sys.mkdir()
+
+    got = sh_embeddings.resolve_model_cache(system_dir=empty_sys)
+    expect = (fake_home / ".cache" / "shelley" / "fastembed", False)
+    assert got == expect
+    assert got[0] != Path("/tmp/fastembed_cache")
+
+
+def test_hybrid_search_falls_back_to_lexical_when_null_embeddings(
+    built_db: Path,
+) -> None:
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=built_db,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        got = [h.cvmfs_id for h in engine.search("rna-seq")]
+        assert engine.last_mode == "lexical"
+        assert "salmon" in got
+    finally:
+        engine.close()
+
+
+def test_hybrid_search_falls_back_to_lexical_when_unavailable_or_embed_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    vec_db = _write_vector_db(tmp_path)
+
+    monkeypatch.setattr(sh_embeddings, "embeddings_available", lambda: False)
+    no_ml_engine = sh_embeddings.HybridSearchEngine(db_path=vec_db)
+    try:
+        got_no_ml = [h.cvmfs_id for h in no_ml_engine.search("alignment")]
+        assert no_ml_engine.last_mode == "lexical"
+        assert got_no_ml == ["alpha", "beta"]
+    finally:
+        no_ml_engine.close()
+
+    def failing_embed(_: str) -> list[float]:
+        raise RuntimeError("offline")
+
+    failing_engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db, embed_fn=failing_embed
+    )
+    try:
+        got_err = [h.cvmfs_id for h in failing_engine.search("alignment")]
+        assert failing_engine.last_mode == "lexical"
+        assert got_err == ["alpha", "beta"]
+    finally:
+        failing_engine.close()
+
+
+def test_hybrid_search_fuses_rrf_and_citation_boost(tmp_path: Path) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        hits = engine.search("alignment", limit=5)
+        assert engine.last_mode == "hybrid"
+        got_ids = [h.cvmfs_id for h in hits]
+        assert got_ids == ["alpha", "beta", "gamma"]
+
+        expect_alpha = (1.0 / (25 + 1) + 1.0 / (25 + 2)) * (
+            1.0 + 0.05 * math.log10(1 + 1000)
+        )
+        expect_gamma = (1.0 / (25 + 1)) * (1.0 + 0.05 * math.log10(1 + 500))
+        assert hits[0].score == pytest.approx(expect_alpha, rel=1e-6)
+        assert hits[2].score == pytest.approx(expect_gamma, rel=1e-6)
+    finally:
+        engine.close()
+
+
+def test_warm_models_raises_when_embeddings_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(sh_embeddings, "embeddings_available", lambda: False)
+    with pytest.raises(RuntimeError, match=r"shelley\[embeddings\]"):
+        sh_embeddings.warm_models(cache_dir=tmp_path / "models")

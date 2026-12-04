@@ -33,3 +33,11 @@ Why search is designed the way it is. For field schemas and coverage numbers, se
    $$\text{score}(d) = \left(\frac{m(d)}{M}\right)^{1.6} \cdot \left(\text{bm25\_norm}(d) + 0.07 \cdot \log_{10}(1 + \text{citation\_count}(d))\right)$$
 
    Results are sorted deterministically by `(-round(score, 6), cvmfs_id)` and truncated to top `5` by default (`-n N` / `--limit N`).
+
+## Optional semantic search (`shelley[embeddings]` — Hybrid RRF)
+
+When installed with `shelley[embeddings]` (`numpy` + CPU-only `fastembed`), `HybridSearchEngine` (`shelley/search/embeddings.py`) upgrades queries to hybrid retrieval while keeping standard `shelley` installs completely ML-free:
+
+- **Precomputed vectors**: `search_index.db` stores L2-normalised `float16[384]` vectors (`BAAI/bge-small-en-v1.5`) per tool, so opting into `shelley[embeddings]` works immediately without rebuilding the index.
+- **Lazy & multi-user safe**: `numpy` and `fastembed` are imported lazily only during Hybrid searches (`0 ms` overhead on `--help`, `build`, `clean`, and `find`), and the ONNX cache resolves `SHELLEY_MODEL_CACHE_DIR` → `/opt/uv/shelley-models` → `~/.cache/shelley/fastembed` (never `/tmp/fastembed_cache`).
+- **Reciprocal Rank Fusion + citation tie-breaker**: fuses top 100 BM25 and top 100 cosine-similarity candidates (`k = 25`) with a multiplicative citation boost (`1 + 0.05 * log10(1 + citation_count)`), falling back automatically to Lexical Mode if `embeddings` is absent, `embedding` is `NULL`, or offline ONNX loading fails.

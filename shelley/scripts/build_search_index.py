@@ -335,7 +335,15 @@ def _compute_embeddings(rows: list[IndexedToolRow]) -> list[bytes]:
     import numpy as np  # noqa: PLC0415
     from fastembed import TextEmbedding  # noqa: PLC0415
 
-    model = TextEmbedding(EMBEDDING_MODEL, threads=2)
+    from shelley.search.embeddings import resolve_model_cache  # noqa: PLC0415
+
+    cache_dir, local_files_only = resolve_model_cache()
+    model = TextEmbedding(
+        EMBEDDING_MODEL,
+        cache_dir=str(cache_dir),
+        local_files_only=local_files_only,
+        threads=2,
+    )
     texts = [_embedding_text(row) for row in rows]
     vectors = list(model.embed(texts, batch_size=64))
     blobs: list[bytes] = []
