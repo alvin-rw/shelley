@@ -2,82 +2,34 @@
 
 Why search is designed the way it is. For field schemas and coverage numbers, see [docs/reference/data-sources.md](../reference/data-sources.md).
 
-## Why RSEC over toolfinder as the default search source
+## Pre-built SQLite FTS5 index (`search_index.db`)
 
-shelley has two metadata corpora: `toolfinder_meta.yaml` (AustralianBioCommons) and `rsec_meta.json.gz` (Research Software Ecosystem). RSEC is the default for `search` because its EDAM coverage is substantially higher:
+`shelley search` and `shelley find` read from a pre-built, read-only SQLite database (`shelley/data/search_index.db`) constructed locally by `shelley-build-index` from `rsec_meta.json.gz` and `galaxy_singularity_cache.json.gz`:
 
-| Field | toolfinder | RSEC bio.tools |
-|---|---|---|
-| entries | 714 | 34,130 |
-| description | 72.5 % | 100 % |
-| edam-operations | 69.7 % | 91.6 % |
-| edam-topics | 69.7 % | 95.0 % |
+- **Zero runtime JSON decompression for search**: queries open `search_index.db` with `mode=ro` using stdlib `sqlite3` (`<20 ms` cold CLI queries).
+- **CVMFS-only results**: every indexed row corresponds to a tagged container in `galaxy_singularity_cache.json.gz`, so every `cvmfs_id` returned by `shelley search` can be passed directly to `shelley find <id>` and `shelley build <id>`.
 
-Before searching, the 34,130 RSEC entries are filtered to only those with a matching container in the CVMFS cache (`galaxy_singularity_cache.json.gz`). This means every result returned by `search` can be installed immediately with `shelley build`. The effective search corpus is the intersection of bio.tools metadata and CVMFS-hosted containers.
+## 4-pass CVMFS ↔ RSEC matching
 
-The CVMFS filter runs at search time rather than being pre-computed. The two artifacts (`rsec_meta.json.gz` and `galaxy_singularity_cache.json.gz`) update independently — a pre-filtered artifact would require coordinating both rebuild steps. Runtime cost is low (a list comprehension over ~34K entries), so runtime filtering is preferable for now.
+`build_search_index.py` joins CVMFS containers to bio.tools entries in strict priority order:
 
-## Why bio.tools only within the RSEC corpus
+1. **Pass 0 — Curated major-version aliases**: maps `gatk` → `gatk4` and `macs` → `macs3` while excluding superseded legacy containers (`gatk` 3.8).
+2. **Pass A1 — Exact lowercase ID match**: preserves distinct `-` vs `_` containers (`t_coffee` vs `t-coffee`).
+3. **Pass A2 — Separator-normalised ID match**: matches remaining hyphen/underscore variants (`integron_finder` ↔ `integron-finder`).
+4. **Pass B — Validated BioConda prefix strip**: handles `bioconductor-*`, `r-*`, `perl-bio-*`, and `perl-bioperl` only. `r-*` matches are validated against RSEC `tool_type`, `language`, and `collection_id` (plus homepage/description heuristics when both are empty) to block false positives from web portals (`r-eggnog`), Perl tools (`r-gdtools`), or generic packages (`r-car`).
 
-The RSEC content repository aggregates multiple upstream sources. Each tool directory can contain several JSON/YAML files — one per source. Only `*.biotools.json` files are ingested:
+## Why `edam-inputs` and `edam-outputs` are excluded from FTS5
 
-| Source | Files | Description | EDAM | Additive entries |
-|---|---|---|---|---|
-| `*.biotools.json` | 34,130 | 100 % | ops 92 %, topics 95 % | — (primary) |
-| `*.galaxy.json` | 503 | 98 % | ops 94 %, topics 93 % | ~0 — subset of bio.tools |
-| `*.bioconductor.json` | 2,402 | 100 % | — (uses `biocViews`) | ~815 not in bio.tools |
-| `*.oeb.metrics.json` | 40,968 | — | — | performance metrics only |
+`edam-inputs` and `edam-outputs` are stored in `tools` for display in `shelley find`, but excluded from `tools_fts` because their coverage across RSEC is sparse (~10–12%).
 
-**Galaxy** wrappers carry EDAM because they pull from bio.tools, but they represent only 503 of the same tools already in the 34,130-entry bio.tools set.
+## Query sanitization, synonyms & coordination-weighted BM25
 
-**Bioconductor** is the only source with meaningful additive coverage: ~815 R packages (34 % of 2,402) are absent from bio.tools. They have 100 % description coverage and the `biocViews` vocabulary (`RNASeq`, `SingleCell`, `DifferentialExpression`, …). The blocker is that `biocViews` is not EDAM — mixing the two vocabularies without relevance ranking would produce noisy results. Adding Bioconductor is a concrete future-work item.
+`SqliteSearchIndex` (`shelley/search/sqlite_source.py`) processes queries in three steps:
 
-**OEB metrics** are benchmarking measurements, not tool metadata.
+1. **Normalise & strip stopwords**: lowercases, strips non-word punctuation (preserving hyphens), removes `STOP_WORDS`, and falls back to raw tokens if every token was a stopword.
+2. **Syntax-safe FTS5 clauses & synonym OR-groups**: double-quotes every literal term/phrase so special characters (`rna-seq`, `c++`, `NOT`, `NEAR`) never trigger FTS5 syntax errors, while preserving Porter stemming (`tokenize='porter unicode61'`). Common bioinformatics forms (`rnaseq`/`rna-seq`, `scrnaseq`, `single-cell`, `bacterial`/`bacteria`, `call`/`calling`/`caller`, `phylogenetics`/`phylogeny`, `annotate`/`annotation`) expand to compact OR-groups.
+3. **Coordination-weighted BM25 + citation tie-breaking**: counts how many query clauses $m(d)$ out of $M$ matched each tool, computes weighted BM25 over `(name, cvmfs_id, edam_operations, edam_topics, description)`, and scores:
 
-## Why edam-inputs and edam-outputs are excluded from search
+   $$\text{score}(d) = \left(\frac{m(d)}{M}\right)^{1.6} \cdot \left(\text{bm25\_norm}(d) + 0.07 \cdot \log_{10}(1 + \text{citation\_count}(d))\right)$$
 
-`edam-inputs` and `edam-outputs` are stored in the artifact but not matched against queries. Two reasons:
-
-**Coverage is too sparse.** Across 34,130 bio.tools entries, inputs are populated for only 11.7 % and outputs for only 9.7 %. Matching against a field that is absent for 88–90 % of the corpus produces unpredictable results.
-
-**Low coverage is not a non-popular tool artefact.** Among the 13 tools from the build regression matrix that are in RSEC, inputs are annotated for 54 % and outputs for 46 % — better than the corpus average, but still absent for widely-used tools like fastp, sambamba, samblaster, star-fusion, seurat, and MultiQC inputs. I/O is therefore unreliable even for high-profile tools.
-
-When relevance ranking exists, matched I/O tokens could be weighted lower than operations or topics to limit noise. Until then, they are excluded.
-
-## Why broad queries return many results
-
-The search algorithm is OR-based token matching: a tool matches if *any* expanded query token appears in *any* of its searchable fields (name, description, edam-operations, edam-topics). OR means *any token can match, not all* — the opposite of how a web search works.
-
-The scale of this effect (measured against the full unfiltered RSEC corpus of 34,130 entries):
-
-| Query | Tokens after expansion | Results |
-|---|---|---|
-| `"variant calling"` | variant, calling | 2,213 |
-| `"splice site prediction"` | splice, site, prediction | 7,260 |
-| `"nanopore"` | nanopore | 198 |
-| `"chip-seq"` | chip-seq, chipseq, chip, seq | 4,068 |
-| `"chipseq"` | chipseq | 660 |
-
-Two patterns stand out:
-
-**Fewer tokens → fewer results.** `"nanopore"` (one token, 198 results) is far more specific than `"variant calling"` (two tokens, 2,213). `"splice site prediction"` expands to three tokens and returns more results than `"variant calling"`, not fewer.
-
-**Hyphens multiply tokens.** `"chip-seq"` produces four tokens after hyphen expansion (chip-seq, chipseq, chip, seq), which is why it returns 6× more results than `"chipseq"` (one token). Omitting the hyphen is more specific.
-
-## Why there is no relevance ranking in the current search
-
-Results are sorted alphabetically. Relevance ranking (weighted scoring by field, match position, or term frequency) is not implemented because:
-
-- Without ranking, adding synonym expansion or vocabulary mixing creates noise with no way to bury irrelevant matches.
-- Alphabetical ordering is deterministic and transparent - results are the same on every run.
-- The match provenance (which tokens matched which fields) is already tracked internally; this is the foundation for future ranking.
-
-Weighted ranking over `name`, `description`, `edam-operations`, and `edam-topics` with different weights per field, is a possible next step. Ranking would also make the OR-match breadth useful rather than noisy: many weak matches would rank below a few strong ones.
-
-## Future improvements
-
-**Relevance ranking.** Weighted scoring by field (name match > EDAM match > description match) and match position is the highest-leverage improvement. It would turn the current broad OR-match into a usable ranked list without requiring a vocabulary change.
-
-**bio.tools popularity signals.** bio.tools exposes citation count and usage metrics per tool. Incorporating these as a ranking signal would surface widely-used tools above obscure ones with the same keyword match.
-
-**Semantic and NLP-based search.** Natural language queries (`"how do I QC my reads?"`) require semantic understanding beyond keyword matching. Options include embedding-based retrieval (RAG) or an MCP-connected language model that reformulates queries into technical terms before matching.
+   Results are sorted deterministically by `(-round(score, 6), cvmfs_id)` and truncated to top `5` by default (`-n N` / `--limit N`).

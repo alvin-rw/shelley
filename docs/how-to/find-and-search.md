@@ -10,6 +10,8 @@ Use `find` when you know the tool's name.
 shelley find fastqc
 shelley find STAR          # case-insensitive
 shelley find bwa-mem2      # hyphens and underscores handled automatically
+shelley find seurat        # resolves bio.tools ID to CVMFS r-seurat
+shelley find singler       # resolves display name to bioconductor-singler
 ```
 
 **Returns:**
@@ -42,33 +44,28 @@ Use `search` when you know what you want to do but not which tool does it.
 
 ```bash
 shelley search "quality control"
-shelley search "variant calling"
+shelley search "variant calling" -n 10
 shelley search "genome assembly"
-shelley search "adapter trimming"
+shelley search "adapter trimming" --limit 20
 ```
 
-**Returns:** A list of matching tool names sorted alphabetically, each with a `shelley find <name>` command to get full details. Results are filtered to tools that have a container available on CVMFS, so every result can be installed directly with `shelley build`.
+**Returns:** The top 5 ranked CVMFS-available tools by default (adjust with `-n N` / `--limit N`), using the installable `cvmfs_id` (e.g. `r-seurat`, `gatk4`, `bioconductor-singler`, `salmon`) so every result works directly in `shelley find <id>` and `shelley build <id>`.
 
 ### Tips for better results
 
-The search is OR-based: **more words → more results, not fewer.** Each additional word is another independent match condition. Use the fewest, most domain-specific terms you know:
+`shelley search` uses coordination-weighted BM25 ranking with bioinformatics synonym expansion and Europe PMC citation tie-breaking: **adding specific keywords narrows and sharpens the top results** rather than expanding them.
 
 | Avoid | Better |
 |---|---|
-| `"check if my fastq data is good"` | `"quality control"` |
+| `"check if my fastq data is good"` | `"genomics quality"` |
 | `"tool that finds where mutations are"` | `"variant calling"` |
-| `"assembling a genome from scratch"` | `"de novo assembly"` |
-| `"RNA-seq analysis"` | `"RNA-seq"` |
+| `"assembling a genome from scratch"` | `"bacterial genome assembly"` |
+| `"single cell"` | `"scrnaseq clustering"` |
 
-If you get too many results, **remove words rather than adding them.** A single specific technical term (e.g., `"nanopore"`) returns far fewer results than a phrase (`"nanopore sequencing analysis"`).
+### Notes
 
-Note that hyphens are expanded during tokenisation — `"chip-seq"` matches any tool containing *chip*, *seq*, or *chipseq*, while `"chipseq"` matches only the compound form.
-
-### Known limitations
-
-- **Returns many results for broad queries.** "OR-based" means any token can match, not all — the opposite of how a Google search works. `"quality control"` matches every tool that mentions either *quality* or *control* anywhere in its metadata, not only tools where both appear together. The current result set is large and unsorted by relevance.
-- **No relevance ranking.** Results are sorted alphabetically, not by how well they match. The best tool for your task may be anywhere in the list.
-- **Keyword-based, not semantic.** `"how do I QC my reads?"` will not match a tool described as _"quality control for sequencing data"_ — exact technical terms are required.
+- **Multi-concept queries rank higher:** tools matching all query concepts outrank tools matching only one (e.g. `"genomics quality"` ranks `multiqc` and `quast` above tools matching only `"quality"`).
+- **Deterministic ranking:** identical queries always return the same tools in the same order.
 - **Metadata is incomplete for some tools.** If `find` returns no description, check the tool's homepage directly or try `search` with related terms.
 
-For the design rationale behind these limitations, see [docs/explanation/search-design.md](../explanation/search-design.md).
+For the design rationale, see [docs/explanation/search-design.md](../explanation/search-design.md).

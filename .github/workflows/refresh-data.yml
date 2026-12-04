@@ -62,6 +62,13 @@ jobs:
             | tee "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Rebuild search index
+        id: search_index
+        if: steps.compare.outputs.changed == 'true'
+        run: |
+          uv run shelley-build-index --out "$RUNNER_TEMP/search_index.db"
+          mv "$RUNNER_TEMP/search_index.db" shelley/data/search_index.db
+
       - name: Open pull request
         if: steps.compare.outputs.changed == 'true'
         env:

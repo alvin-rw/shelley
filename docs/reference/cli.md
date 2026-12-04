@@ -21,7 +21,7 @@ shelley find <tool_name> [-v]
 
 `-vv` and `-v -v` are accepted and mean the same as `-v`.
 
-Looks up a tool by name. Case-insensitive; handles hyphen/underscore variants. Matches against the `id` and `name` fields in the RSEC corpus; falls back to fuzzy matching when no exact match is found.
+Looks up a tool by name (`cvmfs_id`, `biotools_id`, or display `name`). Case-insensitive; handles hyphen/underscore variants and BioConda prefixes (e.g. `seurat` → `r-seurat`, `singler` → `bioconductor-singler`). Falls back to fuzzy matching when no exact match is found.
 
 **Returns:** Tool description, homepage, and EDAM operations; a table of container versions with install status (✓ = installed and loadable on this system); an install prompt. Versions are ordered by the same rule `build` uses, so the top row is the version `shelley build <tool>` installs. By default only the five most recent versions are shown. `-v` lists every build instead, with a **Container Path** column.
 
@@ -30,18 +30,17 @@ Looks up a tool by name. Case-insensitive; handles hyphen/underscore variants. M
 ## `search`
 
 ```bash
-shelley search <query>
+shelley search <query> [-n N]
 ```
 
-| Argument | Type | Required |
-|---|---|---|
-| `query` | string | Yes |
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `query` | string | Yes | Keywords or description |
+| `-n N`, `--limit N` | int | No | Maximum results to return (default: `5`) |
 
-Keyword search across tool metadata. Matches on name, description, EDAM operations, and EDAM topics. Results returned in alphabetical order.
+Ranked search across CVMFS-available tools in `search_index.db` using coordination-weighted FTS5 BM25 over `name`, `cvmfs_id`, `edam_operations`, `edam_topics`, and `description`, with Europe PMC citation tie-breaking.
 
-**Returns:** List of matching tools with descriptions and latest container versions.
-
-> Relevance ranking is under development.
+**Returns:** Top `N` matching tools with installable `cvmfs_id`s and descriptions (paginated in pages of 10 when `N > 10`).
 
 ---
 
@@ -119,7 +118,7 @@ Starts a REPL session. Available commands inside the REPL:
 
 ```
 find <tool_name> [-v]
-search <description>
+search <description> [-n N]
 build <tool_spec>
 clean <tool>:<version> [-y]
 help

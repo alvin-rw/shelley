@@ -1,6 +1,10 @@
 """
 RsecSource — loads and searches the RSEC bio.tools corpus.
 
+Note: ``SqliteSearchIndex`` (``shelley/data/search_index.db``) is the default
+production search engine; ``RsecSource`` remains supported for test injection
+and direct corpus inspection.
+
 The RSEC artifact (rsec_meta.json.gz) stores EDAM fields as plain string lists,
 already flattened during ingestion by build_rsec_meta.py. This means
 _flatten_edam() passes them through unchanged, unlike toolfinder entries which
