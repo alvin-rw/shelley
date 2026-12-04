@@ -946,13 +946,98 @@ def test_hybrid_search_fuses_rrf_and_citation_boost(tmp_path: Path) -> None:
         assert got_ids == ["alpha", "beta", "gamma"]
 
         expect_alpha = (1.0 / (25 + 1) + 1.0 / (25 + 2)) * (
-            1.0 + 0.05 * math.log10(1 + 1000)
+            1.0 + 0.30 * math.log10(1 + 1000) + 0.35 * math.log10(1 + 1)
         )
-        expect_gamma = (1.0 / (25 + 1)) * (1.0 + 0.05 * math.log10(1 + 500))
+        expect_gamma = (1.0 / (25 + 1)) * (
+            1.0 + 0.30 * math.log10(1 + 500) + 0.35 * math.log10(1 + 1)
+        )
         assert hits[0].score == pytest.approx(expect_alpha, rel=1e-6)
         assert hits[2].score == pytest.approx(expect_gamma, rel=1e-6)
     finally:
         engine.close()
+
+
+def _write_version_tiebreak_db(tmp_path: Path) -> Path:
+    rsec_path = tmp_path / "rsec_ver.json.gz"
+    galaxy_path = tmp_path / "galaxy_ver.json.gz"
+    db_path = tmp_path / "search_ver.db"
+
+    rsec_entries = [
+        {
+            "id": "tool-few",
+            "name": "ToolFew",
+            "description": "Variant calling utility for sequencing data",
+            "edam-operations": ["Variant calling"],
+            "edam-topics": ["Genomics"],
+            "citation_count": 0,
+        },
+        {
+            "id": "tool-many",
+            "name": "ToolMany",
+            "description": "Variant calling utility for sequencing data",
+            "edam-operations": ["Variant calling"],
+            "edam-topics": ["Genomics"],
+            "citation_count": 0,
+        },
+    ]
+    galaxy_entries = [
+        {"tool_name": "tool-few", "tag": "1.0--0", "mtime": 1.0},
+        *[
+            {"tool_name": "tool-many", "tag": f"1.{i}--0", "mtime": float(i + 1)}
+            for i in range(20)
+        ],
+    ]
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": rsec_entries}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": galaxy_entries}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    vec = struct.pack("<4e", 1.0, 0.0, 0.0, 0.0)
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE tools SET embedding = ?", (vec,))
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def test_version_count_boosts_zero_citation_tool_in_lexical_and_hybrid(
+    tmp_path: Path,
+) -> None:
+    db_path = _write_version_tiebreak_db(tmp_path)
+    lex = sh_sqlite.SqliteSearchIndex(db_path)
+    hyb = sh_embeddings.HybridSearchEngine(
+        db_path=db_path, embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0]
+    )
+    try:
+        got_lex = [h.cvmfs_id for h in lex.search("variant calling", limit=5)]
+        got_hyb = [h.cvmfs_id for h in hyb.search("variant calling", limit=5)]
+        expect = ["tool-many", "tool-few"]
+        assert got_lex == expect
+        assert got_hyb == expect
+    finally:
+        lex.close()
+        hyb.close()
+
+
+def test_not_version_count_overrides_high_citation_when_versions_equal(
+    tmp_path: Path,
+) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    lex = sh_sqlite.SqliteSearchIndex(vec_db)
+    hyb = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db, embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0]
+    )
+    try:
+        got_lex = [h.cvmfs_id for h in lex.search("alignment", limit=5)]
+        got_hyb = [h.cvmfs_id for h in hyb.search("alignment", limit=5)]
+        assert got_lex == ["alpha", "beta"]
+        assert got_hyb[:2] == ["alpha", "beta"]
+    finally:
+        lex.close()
+        hyb.close()
 
 
 def test_warm_models_raises_when_embeddings_unavailable(

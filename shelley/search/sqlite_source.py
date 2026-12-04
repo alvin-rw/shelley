@@ -18,6 +18,9 @@ from shelley.utils.globals import DATA_DIR
 
 DEFAULT_DB_PATH = DATA_DIR / "search_index.db"
 
+LEX_CITATION_WEIGHT = 0.07
+LEX_VERSION_WEIGHT = 0.07
+
 _ALL_STOP_WORDS: frozenset[str] = frozenset().union(*STOP_WORDS.values())
 _TOKEN_CLEAN_RE = re.compile(r"[^\w\s\-]")
 
@@ -225,7 +228,12 @@ class SqliteSearchIndex:
             coverage = (matched / total_clauses) ** 1.6
             bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
             citations = max(0, int(row["citation_count"] or 0))
-            score = coverage * (bm25_norm + 0.07 * math.log10(1 + citations))
+            versions = max(0, int(row["version_count"] or 0))
+            score = coverage * (
+                bm25_norm
+                + LEX_CITATION_WEIGHT * math.log10(1 + citations)
+                + LEX_VERSION_WEIGHT * math.log10(1 + versions)
+            )
             hits.append(_row_to_hit(row, score=score))
 
         hits.sort(key=lambda h: (-round(h.score, 6), h.cvmfs_id))

@@ -30,7 +30,8 @@ EMBEDDING_DIM = 384
 SYSTEM_MODEL_CACHE_DIR = Path("/opt/uv/shelley-models")
 
 RRF_K = 25
-CITATION_BETA = 0.05
+CITATION_BETA = 0.30
+VERSION_GAMMA = 0.35
 CANDIDATE_POOL = 100
 
 
@@ -281,7 +282,13 @@ class HybridSearchEngine:
                 1.0 / (RRF_K + r_vec) if r_vec is not None else 0.0
             )
             citations = max(0, hit.citation_count)
-            score = base_rrf * (1.0 + CITATION_BETA * math.log10(1 + citations))
+            versions = max(0, hit.version_count)
+            adoption_boost = (
+                1.0
+                + CITATION_BETA * math.log10(1 + citations)
+                + VERSION_GAMMA * math.log10(1 + versions)
+            )
+            score = base_rrf * adoption_boost
             fused.append(replace(hit, score=score))
 
         fused.sort(key=lambda h: (-round(h.score, 6), h.cvmfs_id))

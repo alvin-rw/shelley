@@ -35,11 +35,14 @@ from shelley.search.embeddings import (
     CITATION_BETA,
     EMBEDDING_MODEL,
     RRF_K,
+    VERSION_GAMMA,
     embeddings_available,
     resolve_model_cache,
 )
 from shelley.search.sqlite_source import (
     DEFAULT_DB_PATH,
+    LEX_CITATION_WEIGHT,
+    LEX_VERSION_WEIGHT,
     SqliteSearchIndex,
     build_fts_clauses,
     normalise_query,
@@ -85,9 +88,11 @@ class RankParams:
 
     bm25_weights: tuple[float, float, float, float, float] = (10.0, 3.0, 4.5, 3.5, 2.0)
     coverage_exp: float = 1.6
-    lex_citation_weight: float = 0.07
+    lex_citation_weight: float = LEX_CITATION_WEIGHT
+    lex_version_weight: float = LEX_VERSION_WEIGHT
     rrf_k: int = RRF_K
     citation_beta: float = CITATION_BETA
+    version_gamma: float = VERSION_GAMMA
     lex_weight: float = 1.0
     sem_weight: float = 1.0
     candidate_pool: int = CANDIDATE_POOL
@@ -447,7 +452,9 @@ def rank_lexical(
         coverage = (matched / total_clauses) ** params.coverage_exp
         bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
         score = coverage * (
-            bm25_norm + params.lex_citation_weight * math.log10(1 + tool.citation_count)
+            bm25_norm
+            + params.lex_citation_weight * math.log10(1 + tool.citation_count)
+            + params.lex_version_weight * math.log10(1 + tool.version_count)
         )
         scored.append((tool, score))
 
@@ -516,7 +523,9 @@ def rank_hybrid(
         if rid in vec_ranks:
             base_rrf += params.sem_weight / (params.rrf_k + vec_ranks[rid])
         score = base_rrf * (
-            1.0 + params.citation_beta * math.log10(1 + tool.citation_count)
+            1.0
+            + params.citation_beta * math.log10(1 + tool.citation_count)
+            + params.version_gamma * math.log10(1 + tool.version_count)
         )
         scored.append((tool, score))
 
@@ -819,8 +828,10 @@ def run_sweep(
                         bm25_weights=base_params.bm25_weights,
                         coverage_exp=base_params.coverage_exp,
                         lex_citation_weight=base_params.lex_citation_weight,
+                        lex_version_weight=base_params.lex_version_weight,
                         rrf_k=rrf_k,
                         citation_beta=beta,
+                        version_gamma=base_params.version_gamma,
                         lex_weight=lex_w,
                         sem_weight=sem_w,
                         candidate_pool=pool,
@@ -1077,9 +1088,13 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--use-query-embed", action="store_true")
     parser.add_argument("--bm25-weights", type=str, default="10.0,3.0,4.5,3.5,2.0")
     parser.add_argument("--coverage-exp", type=float, default=1.6)
-    parser.add_argument("--lex-citation-weight", type=float, default=0.07)
+    parser.add_argument(
+        "--lex-citation-weight", type=float, default=LEX_CITATION_WEIGHT
+    )
+    parser.add_argument("--lex-version-weight", type=float, default=LEX_VERSION_WEIGHT)
     parser.add_argument("--rrf-k", type=int, default=RRF_K)
     parser.add_argument("--citation-beta", type=float, default=CITATION_BETA)
+    parser.add_argument("--version-gamma", type=float, default=VERSION_GAMMA)
     parser.add_argument("--lex-weight", type=float, default=1.0)
     parser.add_argument("--sem-weight", type=float, default=1.0)
     parser.add_argument("--candidate-pool", type=int, default=CANDIDATE_POOL)
@@ -1114,8 +1129,10 @@ def main(argv: list[str] | None = None) -> None:
         bm25_weights=bm25_weights,
         coverage_exp=args.coverage_exp,
         lex_citation_weight=args.lex_citation_weight,
+        lex_version_weight=args.lex_version_weight,
         rrf_k=args.rrf_k,
         citation_beta=args.citation_beta,
+        version_gamma=args.version_gamma,
         lex_weight=args.lex_weight,
         sem_weight=args.sem_weight,
         candidate_pool=args.candidate_pool,
