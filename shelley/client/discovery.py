@@ -17,9 +17,8 @@ from ..errors import AmbiguousTag, ShelleyError
 from ..galaxy.catalogue import GalaxyCatalogue
 from ..galaxy.exposer import ShpcExposer
 from ..results import FindResult, TagState
-from ..search.rsec import RsecSource
 from ..tools.lmod import Lmod
-from ..utils.args import parse_force_flag, parse_verbose
+from ..utils.args import parse_force_flag, parse_limit, parse_verbose
 from ..utils.render import paginate, print_find_hint, render_tool_table
 from ..utils.style import ShelleyStyle, console, print_info, print_warning
 
@@ -33,9 +32,7 @@ def run_find(argv: list[str]) -> int:
         print_info("Usage: [command]shelley find <tool_name> [-v][/command]")
         return 1
     with ShelleyStyle.create_status(f"Searching for tool: {positional[0]}"):
-        result = services.find(
-            positional[0], GalaxyCatalogue(), RsecSource().load(), verbose=verbose
-        )
+        result = services.find(positional[0], GalaxyCatalogue(), verbose=verbose)
     _render_find(result, verbose)
     return 0
 
@@ -168,24 +165,29 @@ def _table(title: str) -> Table:
 
 # ------------------------------------------------------------------ search
 def run_search(argv: list[str]) -> int:
-    if not argv:
-        print_warning("Missing search terms")
-        print_info("Usage: [command]shelley search <description>[/command]")
+    try:
+        limit, positional = parse_limit(argv, default=5)
+    except ValueError as exc:
+        print_warning(str(exc))
+        print_info("Usage: [command]shelley search <description> [-n N][/command]")
         return 1
-    query = " ".join(argv)
+    if not positional:
+        print_warning("Missing search terms")
+        print_info("Usage: [command]shelley search <description> [-n N][/command]")
+        return 1
+    query = " ".join(positional)
     with ShelleyStyle.create_status(f"Searching for: {query}"):
         try:
-            source = RsecSource().load()
+            results = services.search(query, limit=limit)
         except FileNotFoundError:
             console.print(
                 ShelleyStyle.create_error_panel(
                     "Corpus Not Found",
-                    "rsec_meta.json.gz is missing.",
-                    "Run: shelley-build-rsec",
+                    "search_index.db is missing.",
+                    "Run: shelley-build-index",
                 )
             )
             return 1
-        results = services.search(query, source, GalaxyCatalogue())
     if not results:
         console.print(
             ShelleyStyle.create_error_panel(

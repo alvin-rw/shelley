@@ -20,6 +20,7 @@ from shelley.search.sqlite_source import SqliteSearchIndex
 from shelley.tags import Tag
 from shelley.tools.lmod import Lmod
 from shelley.tools.shpc import ShpcFailed
+from shelley.utils import args as sh_args
 from shelley.utils import globals as gl
 
 from .conftest import MULLED, golden_entries
@@ -354,15 +355,86 @@ def test_missing_arguments_print_usage_and_exit_1(runner, capsys, monkeypatch):
 def test_find_verbose_flags(flags, catalogue, monkeypatch):
     seen = {}
 
-    def find(query, catalogue, source, verbose=False):
+    def find(query, catalogue, source=None, verbose=False):
         seen.update(query=query, verbose=verbose)
         return services.FindResult(query=query, tool=None)
 
     monkeypatch.setattr(discovery.services, "find", find)
     monkeypatch.setattr(discovery, "GalaxyCatalogue", lambda: catalogue)
-    monkeypatch.setattr(discovery.RsecSource, "load", lambda self: None)
     assert discovery.run_find(["samtools", *flags]) == 0
     assert seen == {"query": "samtools", "verbose": True}
+
+
+@pytest.mark.parametrize(
+    ("argv", "expect"),
+    [
+        ([], (5, [])),
+        (["variant", "calling", "-n", "10"], (10, ["variant", "calling"])),
+        (["--limit", "3", "qc"], (3, ["qc"])),
+        (["-n=7", "rnaseq"], (7, ["rnaseq"])),
+        (["--limit=12", "align"], (12, ["align"])),
+    ],
+)
+def test_parse_limit_extracts_flag_and_positionals(argv, expect):
+    got = sh_args.parse_limit(argv, default=5)
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-n"],
+        ["--limit"],
+        ["-n", "0"],
+        ["-n", "-2"],
+        ["--limit=abc"],
+    ],
+)
+def test_not_parse_limit_accepts_invalid_values(argv):
+    with pytest.raises(ValueError):
+        sh_args.parse_limit(argv, default=5)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expect_query", "expect_limit"),
+    [
+        (["variant", "calling"], "variant calling", 5),
+        (["variant", "calling", "-n", "10"], "variant calling", 10),
+    ],
+)
+def test_run_search_passes_limit_and_renders_results(
+    argv, expect_query, expect_limit, monkeypatch, capsys
+):
+    seen = {}
+
+    def fake_search(query, source=None, catalogue=None, limit=5):
+        seen.update(query=query, limit=limit)
+        return [("gatk4", "Genome Analysis Toolkit")]
+
+    monkeypatch.setattr(discovery.services, "search", fake_search)
+    got = discovery.run_search(argv)
+    out = capsys.readouterr().out
+    assert got == 0
+    assert seen == {"query": expect_query, "limit": expect_limit}
+    assert "gatk4" in out
+
+
+def test_not_run_search_accepts_invalid_limit(capsys):
+    got = discovery.run_search(["-n", "0", "qc"])
+    out = capsys.readouterr().out
+    assert got == 1
+    assert "Usage" in out
+
+
+def test_run_search_missing_index_renders_error_panel(monkeypatch, capsys):
+    def missing_search(query, source=None, catalogue=None, limit=5):
+        raise FileNotFoundError("search_index.db")
+
+    monkeypatch.setattr(discovery.services, "search", missing_search)
+    got = discovery.run_search(["variant", "calling"])
+    out = capsys.readouterr().out
+    assert got == 1
+    assert "shelley-build-index" in out
 
 
 # ------------------------------------------------------------------ SQLite services
