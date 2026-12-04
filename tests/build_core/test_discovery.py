@@ -1,17 +1,22 @@
 """find, search and clean on the new core (migration plan batch 4)."""
 
+import gzip
+import json
 import sys
+from pathlib import Path
 
 import pytest
 
 import shelley.client.discovery as discovery
 from shelley import privilege, services
 from shelley.errors import AmbiguousTag
-from shelley.galaxy.catalogue import GalaxyCatalogue
+from shelley.galaxy.catalogue import DEFAULT_SNAPSHOT, GalaxyCatalogue
 from shelley.galaxy.exposer import ShpcExposer
 from shelley.galaxy.registry import LocalRegistry
 from shelley.results import TagState
+from shelley.scripts import build_search_index as sh_build_index
 from shelley.search.base import MetadataSource
+from shelley.search.sqlite_source import SqliteSearchIndex
 from shelley.tags import Tag
 from shelley.tools.lmod import Lmod
 from shelley.tools.shpc import ShpcFailed
@@ -358,3 +363,188 @@ def test_find_verbose_flags(flags, catalogue, monkeypatch):
     monkeypatch.setattr(discovery.RsecSource, "load", lambda self: None)
     assert discovery.run_find(["samtools", *flags]) == 0
     assert seen == {"query": "samtools", "verbose": True}
+
+
+# ------------------------------------------------------------------ SQLite services
+INDEX_EXTRA = [
+    ("r-seurat", "5.0.1--r43h0_0"),
+    ("bioconductor-singler", "2.4.0--r43h0_0"),
+]
+INDEX_RSEC = [
+    {
+        "id": "samtools",
+        "name": "SAMtools",
+        "description": "Utilities for SAM/BAM alignment files",
+        "edam-operations": ["Read mapping"],
+        "citation_count": 5000,
+    },
+    {
+        "id": "seurat",
+        "name": "Seurat",
+        "description": "Single-cell RNA-seq clustering",
+        "language": ["R"],
+        "collection_id": ["CRAN"],
+        "citation_count": 9000,
+    },
+    {
+        "id": "singler",
+        "name": "SingleR",
+        "description": "Single-cell annotation",
+        "language": ["R"],
+        "collection_id": ["BioConductor"],
+        "citation_count": 2500,
+    },
+    {
+        "id": "star",
+        "name": "STAR",
+        "description": "RNA-seq read alignment",
+        "citation_count": 12000,
+    },
+]
+
+
+def _write_snapshot(path: Path, entries: list[tuple[str, str]]) -> Path:
+    rows = [
+        {
+            "entry_name": f"{tool}:{tag}",
+            "tool_name": tool,
+            "tag": tag,
+            "path": f"/cvmfs/singularity.galaxyproject.org/all/{tool}:{tag}",
+            "size_bytes": 1,
+            "mtime": 0.0,
+        }
+        for tool, tag in entries
+    ]
+    doc = {
+        "generated_at": "test",
+        "cvmfs_root": "test",
+        "entry_count": len(rows),
+        "entries": rows,
+        "tool_names": sorted({tool for tool, _ in entries}),
+    }
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        json.dump(doc, f)
+    return path
+
+
+@pytest.fixture
+def index_catalogue(galaxy_mount, galaxy_snapshot):
+    entries = golden_entries() + INDEX_EXTRA
+    return GalaxyCatalogue(
+        snapshot=galaxy_snapshot(entries), mount=galaxy_mount(entries)
+    )
+
+
+@pytest.fixture
+def index(index_catalogue, tmp_path):
+    rsec_path = tmp_path / "index_rsec.json.gz"
+    db_path = tmp_path / "search_index.db"
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": INDEX_RSEC}, f)
+    sh_build_index.build_index(
+        rsec_path, index_catalogue.snapshot, db_path, generate_embeddings=False
+    )
+    idx = SqliteSearchIndex(db_path)
+    yield idx
+    idx.close()
+
+
+def test_search_index_returns_cvmfs_ids_with_descriptions(index):
+    got = services.search("alignment", index)
+    expect = [
+        ("star", "RNA-seq read alignment"),
+        ("samtools", "Utilities for SAM/BAM alignment files"),
+    ]
+    assert got == expect
+
+
+def test_search_index_respects_limit(index):
+    got = services.search("alignment", index, limit=1)
+    assert len(got) == 1
+
+
+def test_search_default_snapshot_skips_tool_ids(index, monkeypatch, tmp_path):
+    cat = GalaxyCatalogue(snapshot=DEFAULT_SNAPSHOT, mount=tmp_path)
+    monkeypatch.setattr(cat, "tool_ids", lambda: pytest.fail("tool_ids called"))
+    monkeypatch.setattr(services, "get_default_search_index", lambda: index)
+
+    got = services.search("alignment", None, cat)
+    assert len(got) == 2
+
+
+def test_search_custom_catalogue_filters_index_hits(index, tmp_path):
+    snap = _write_snapshot(
+        tmp_path / "only_samtools.json.gz", [("samtools", "1.21--h50ea8bc_3")]
+    )
+    cat = GalaxyCatalogue(snapshot=snap, mount=tmp_path)
+
+    got = [cid for cid, _ in services.search("alignment", index, cat)]
+    expect = ["samtools"]
+    assert got == expect
+
+
+def test_not_search_mutates_metadata_source_entries(catalogue):
+    src = Source(
+        [
+            SAMTOOLS_META,
+            {"id": "seurat", "name": "Seurat", "description": "alignment-free"},
+        ]
+    )
+    services.search("alignment", src, catalogue)
+    assert len(src.entries) == 2
+
+
+@pytest.mark.parametrize(
+    ("query", "expect_tool", "expect_name"),
+    [
+        ("seurat", "r-seurat", "Seurat"),
+        ("r-seurat", "r-seurat", "Seurat"),
+        ("singler", "bioconductor-singler", "SingleR"),
+        ("samtools", "samtools", "SAMtools"),
+    ],
+)
+def test_find_index_resolves_bidirectionally(
+    index, index_catalogue, query, expect_tool, expect_name
+):
+    got = services.find(query, index_catalogue, index)
+    assert got.tool == expect_tool
+    assert got.meta is not None
+    assert got.meta.name == expect_name
+    assert got.versions != ()
+
+
+def test_find_index_unknown_tool_suggests(index, index_catalogue):
+    got = services.find("samtoolz", index_catalogue, index)
+    assert not got.found
+    assert "samtools" in [cid for cid, _ in got.suggestions]
+
+
+def test_not_find_index_suggests_for_metadata_hit_without_containers(index, tmp_path):
+    snap = _write_snapshot(tmp_path / "no_seurat.json.gz", golden_entries())
+    cat = GalaxyCatalogue(snapshot=snap, mount=tmp_path)
+
+    got = services.find("seurat", cat, index)
+    assert got.tool is None
+    assert got.meta is not None
+    assert got.meta.name == "Seurat"
+    assert got.suggestions == ()
+
+
+def test_find_default_index_missing_still_returns_cvmfs_builds(
+    catalogue, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        services,
+        "get_default_search_index",
+        lambda: SqliteSearchIndex(tmp_path / "missing.db"),
+    )
+
+    got = services.find("samtools", catalogue)
+    assert got.tool == "samtools"
+    assert got.meta is None
+    assert got.versions[0].version == "1.21"
+
+
+def test_find_explicit_missing_index_raises(catalogue, tmp_path):
+    with pytest.raises(FileNotFoundError):
+        services.find("samtools", catalogue, SqliteSearchIndex(tmp_path / "missing.db"))

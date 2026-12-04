@@ -11,6 +11,7 @@ Interactive prompting and rendering stay in ``shelley.client``; this module only
 callables for them, so it runs headless in tests.
 """
 
+import copy
 import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
@@ -18,7 +19,7 @@ from difflib import get_close_matches
 
 from .builder.shpc_settings import ensure_shared_shpc_settings
 from .errors import AmbiguousTag, ShelleyError, TagRequired
-from .galaxy.catalogue import GalaxyCatalogue
+from .galaxy.catalogue import DEFAULT_SNAPSHOT, GalaxyCatalogue
 from .galaxy.exposer import Curate, ShpcExposer
 from .results import (
     BuildResult,
@@ -30,6 +31,7 @@ from .results import (
     VersionRow,
 )
 from .search.base import MetadataSource
+from .search.sqlite_source import DEFAULT_DB_PATH, SearchHit, SqliteSearchIndex
 from .tags import Tag, newest_first
 from .utils.perms import apply_build_umask, ensure_shared_layout
 
@@ -161,6 +163,18 @@ def build_resolved(
 
 # ---------------------------------------------------------------------- find / search
 
+_DEFAULT_INDEX: SqliteSearchIndex | None = None
+
+
+def get_default_search_index() -> SqliteSearchIndex:
+    """The shared SqliteSearchIndex for DEFAULT_DB_PATH, opened lazily and reused."""
+    global _DEFAULT_INDEX
+    if _DEFAULT_INDEX is None or _DEFAULT_INDEX.db_path != DEFAULT_DB_PATH:
+        if _DEFAULT_INDEX is not None:
+            _DEFAULT_INDEX.close()
+        _DEFAULT_INDEX = SqliteSearchIndex(DEFAULT_DB_PATH)
+    return _DEFAULT_INDEX
+
 
 class NotInstalled(ShelleyError):
     def __init__(self, tool: str, requested: str | None, installed: list[str]):
@@ -188,7 +202,7 @@ def lookup(source: MetadataSource, name: str) -> dict | None:
 def find(
     query: str,
     catalogue: GalaxyCatalogue,
-    source: MetadataSource,
+    source: MetadataSource | SqliteSearchIndex | None = None,
     verbose: bool = False,
 ) -> FindResult:
     """Metadata, versions and install state for one tool name.
@@ -197,17 +211,41 @@ def find(
     ``shelley build <tool>`` installs (T1), and "installed" means an exact tag match (T4).
     """
     name = re.sub(r"[:/].*$", "", query).strip()
-    entry = lookup(source, name)
-    builds = catalogue.builds(name)
-    if not builds and entry and entry.get("id"):
-        builds = catalogue.builds(entry["id"])
-        if builds:
-            name = entry["id"]
+    meta: ToolMeta | None
+    if source is None or isinstance(source, SqliteSearchIndex):
+        index = source if isinstance(source, SqliteSearchIndex) else None
+        index_ok = True
+        hit: SearchHit | None = None
+        try:
+            index = index or get_default_search_index()
+            hit = index.lookup_tool(name)
+        except FileNotFoundError:
+            if source is not None:
+                raise
+            index_ok = False
+        meta = _meta_from_hit(hit) if hit else None
+        builds = catalogue.builds(name)
+        if not builds and hit is not None:
+            builds = catalogue.builds(hit.cvmfs_id)
+            if builds:
+                name = hit.cvmfs_id
+        if not builds:
+            suggestions: tuple[tuple[str, str], ...] = ()
+            if hit is None and index_ok and index is not None:
+                suggestions = index.suggest(name)
+            return FindResult(name, None, meta=meta, suggestions=suggestions)
+    else:
+        entry = lookup(source, name)
+        builds = catalogue.builds(name)
+        if not builds and entry and entry.get("id"):
+            builds = catalogue.builds(entry["id"])
+            if builds:
+                name = entry["id"]
 
-    meta = _meta(source, entry) if entry else None
-    if not builds:
-        suggestions = () if entry else _suggestions(source, name)
-        return FindResult(name, None, meta=meta, suggestions=suggestions)
+        meta = _meta(source, entry) if entry else None
+        if not builds:
+            suggestions = () if entry else _suggestions(source, name)
+            return FindResult(name, None, meta=meta, suggestions=suggestions)
 
     tool = catalogue.name(name)
     states = catalogue.installed(tool)
@@ -227,21 +265,61 @@ def find(
 
 
 def search(
-    query: str, source: MetadataSource, catalogue: GalaxyCatalogue
+    query: str,
+    source: MetadataSource | SqliteSearchIndex | None = None,
+    catalogue: GalaxyCatalogue | None = None,
+    limit: int | None = 5,
 ) -> list[tuple[str, str]]:
-    """(name, description) of tools matching ``query`` that have a Galaxy container."""
-    ids = {t.replace("-", "_") for t in catalogue.tool_ids()}
-    source.entries = [
-        e
-        for e in source.entries
-        if (e.get("id") or "").lower().replace("-", "_") in ids
-    ]
-    names = source.search(query)
+    """(name, description) of the top ``limit`` tools matching ``query``.
+
+    The default path ranks with the pre-built SQLite index and returns installable
+    ``cvmfs_id`` names. A custom ``MetadataSource`` is searched on a filtered copy so
+    the caller's ``source.entries`` is never mutated.
+    """
+    if source is None or isinstance(source, SqliteSearchIndex):
+        index = source if isinstance(source, SqliteSearchIndex) else None
+        index = index or get_default_search_index()
+        if catalogue is None or catalogue.snapshot == DEFAULT_SNAPSHOT:
+            hits = index.search(query, limit=limit)
+        else:
+            ids = {t.replace("-", "_") for t in catalogue.tool_ids()}
+            hits = [
+                h
+                for h in index.search(query, limit=None)
+                if h.cvmfs_id.lower().replace("-", "_") in ids
+            ]
+            if limit is not None:
+                hits = hits[:limit]
+        return [(h.cvmfs_id, h.description) for h in hits]
+
+    view = copy.copy(source)
+    if catalogue is not None:
+        ids = {t.replace("-", "_") for t in catalogue.tool_ids()}
+        view.entries = [
+            e
+            for e in source.entries
+            if (e.get("id") or "").lower().replace("-", "_") in ids
+        ]
+    else:
+        view.entries = list(source.entries)
+    names = view.search(query, limit=limit)
     described = {
         str(e.get("name") or e.get("id") or ""): str(e.get("description") or "")
-        for e in source.entries
+        for e in view.entries
     }
     return [(n, described.get(n, "")) for n in names]
+
+
+def _meta_from_hit(hit: SearchHit) -> ToolMeta:
+    return ToolMeta(
+        id=hit.biotools_id,
+        name=hit.name,
+        description=hit.description,
+        homepage=hit.homepage,
+        operations=hit.edam_operations,
+        inputs=hit.edam_inputs,
+        outputs=hit.edam_outputs,
+    )
 
 
 def _meta(source: MetadataSource, entry: dict) -> ToolMeta:
