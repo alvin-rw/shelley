@@ -64,7 +64,8 @@ def resolve_model_cache(system_dir: Path | None = None) -> tuple[Path, bool]:
     if _has_onnx_weights(sys_dir):
         return sys_dir, True
 
-    return Path.home() / ".cache" / "shelley" / "fastembed", False
+    user_dir = Path.home() / ".cache" / "shelley" / "fastembed"
+    return user_dir, _has_onnx_weights(user_dir)
 
 
 def warm_models(cache_dir: Path | None = None) -> Path:

@@ -6,6 +6,7 @@ import math
 import sqlite3
 import struct
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -960,3 +961,92 @@ def test_warm_models_raises_when_embeddings_unavailable(
     monkeypatch.setattr(sh_embeddings, "embeddings_available", lambda: False)
     with pytest.raises(RuntimeError, match=r"shelley\[embeddings\]"):
         sh_embeddings.warm_models(cache_dir=tmp_path / "models")
+
+
+def test_resolve_model_cache_sets_local_files_only_for_populated_user_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SHELLEY_MODEL_CACHE_DIR", raising=False)
+    fake_home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    user_dir = fake_home / ".cache" / "shelley" / "fastembed"
+    user_dir.mkdir(parents=True)
+    (user_dir / "model.onnx").write_bytes(b"onnx")
+
+    got = sh_embeddings.resolve_model_cache(system_dir=tmp_path / "absent")
+    expect = (user_dir, True)
+    assert got == expect
+
+
+def test_compute_embeddings_preserves_row_order_when_length_sorted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    class FakeTextEmbedding:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def embed(self, texts: list[str], batch_size: int = 16) -> list[list[float]]:
+            assert batch_size == 16
+            return [[float(len(t)), 1.0, 0.0, 0.0] for t in texts]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        types.SimpleNamespace(TextEmbedding=FakeTextEmbedding),
+    )
+    monkeypatch.setenv("SHELLEY_MODEL_CACHE_DIR", str(tmp_path))
+
+    rows = [
+        sh_build_index.IndexedToolRow(
+            cvmfs_id="long-tool",
+            biotools_id="long-tool",
+            name="LongTool",
+            name_lower="longtool",
+            description="x" * 100,
+            homepage="",
+            license="",
+            edam_operations="",
+            edam_topics="",
+            edam_inputs="",
+            edam_outputs="",
+            version_count=1,
+            citation_count=0,
+            latest_mtime=0.0,
+        ),
+        sh_build_index.IndexedToolRow(
+            cvmfs_id="med-tool",
+            biotools_id="med-tool",
+            name="MedTool",
+            name_lower="medtool",
+            description="y" * 20,
+            homepage="",
+            license="",
+            edam_operations="",
+            edam_topics="",
+            edam_inputs="",
+            edam_outputs="",
+            version_count=1,
+            citation_count=0,
+            latest_mtime=0.0,
+        ),
+        sh_build_index.IndexedToolRow(
+            cvmfs_id="short-tool",
+            biotools_id="short-tool",
+            name="S",
+            name_lower="s",
+            description="z",
+            homepage="",
+            license="",
+            edam_operations="",
+            edam_topics="",
+            edam_inputs="",
+            edam_outputs="",
+            version_count=1,
+            citation_count=0,
+            latest_mtime=0.0,
+        ),
+    ]
+    blobs = sh_build_index._compute_embeddings(rows)
+    assert len(blobs) == 3
+    vals = [struct.unpack("<4e", b)[1] for b in blobs]
+    assert vals[0] < vals[1] < vals[2]

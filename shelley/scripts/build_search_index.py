@@ -334,6 +334,17 @@ def _compute_embeddings(rows: list[IndexedToolRow]) -> list[bytes]:
     """Compute L2-normalised float16[384] embedding blobs via fastembed."""
     import numpy as np  # noqa: PLC0415
     from fastembed import TextEmbedding  # noqa: PLC0415
+    from rich.console import Console  # noqa: PLC0415
+    from rich.progress import (  # noqa: PLC0415
+        BarColumn,
+        MofNCompleteColumn,
+        Progress,
+        SpinnerColumn,
+        TaskProgressColumn,
+        TextColumn,
+        TimeElapsedColumn,
+        TimeRemainingColumn,
+    )
 
     from shelley.search.embeddings import resolve_model_cache  # noqa: PLC0415
 
@@ -342,17 +353,32 @@ def _compute_embeddings(rows: list[IndexedToolRow]) -> list[bytes]:
         EMBEDDING_MODEL,
         cache_dir=str(cache_dir),
         local_files_only=local_files_only,
-        threads=2,
     )
     texts = [_embedding_text(row) for row in rows]
-    vectors = list(model.embed(texts, batch_size=64))
-    blobs: list[bytes] = []
-    for vec in vectors:
-        arr = np.asarray(vec, dtype=np.float32)
-        norm = float(np.linalg.norm(arr))
-        if norm > 0.0:
-            arr = arr / norm
-        blobs.append(arr.astype(np.float16).tobytes())
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
+    sorted_texts = [texts[i] for i in order]
+
+    blobs: list[bytes] = [b""] * len(rows)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TaskProgressColumn(),
+        TimeElapsedColumn(),
+        TimeRemainingColumn(),
+        console=Console(stderr=True),
+    ) as progress:
+        task = progress.add_task(f"Embedding ({EMBEDDING_MODEL})", total=len(rows))
+        for orig_idx, vec in zip(
+            order, model.embed(sorted_texts, batch_size=16), strict=True
+        ):
+            arr = np.asarray(vec, dtype=np.float32)
+            norm = float(np.linalg.norm(arr))
+            if norm > 0.0:
+                arr = arr / norm
+            blobs[orig_idx] = arr.astype(np.float16).tobytes()
+            progress.advance(task)
     return blobs
 
 
