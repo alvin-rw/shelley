@@ -10,6 +10,7 @@ import math
 import re
 import sqlite3
 from dataclasses import dataclass
+from difflib import get_close_matches
 from pathlib import Path
 
 from shelley.utils.constants import STOP_WORDS
@@ -160,6 +161,8 @@ class SqliteSearchIndex:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(self.db_path)
             uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
             conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             conn.row_factory = sqlite3.Row
@@ -237,8 +240,10 @@ class SqliteSearchIndex:
         conn = self._connect()
         queries = (
             f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE LOWER(t.cvmfs_id) = ? LIMIT 1",
-            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE LOWER(t.biotools_id) = ? LIMIT 1",
-            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE t.name_lower = ? LIMIT 1",
+            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE LOWER(t.biotools_id) = ? "
+            "ORDER BY t.citation_count DESC, t.cvmfs_id ASC LIMIT 1",
+            f"SELECT {_SELECT_COLUMNS} FROM tools t WHERE t.name_lower = ? "
+            "ORDER BY t.citation_count DESC, t.cvmfs_id ASC LIMIT 1",
         )
         for sql in queries:
             for variant in variants:
@@ -246,3 +251,40 @@ class SqliteSearchIndex:
                 if row is not None:
                     return _row_to_hit(row)
         return None
+
+    def suggest(
+        self, name: str, limit: int = 8, cutoff: float = 0.6
+    ) -> tuple[tuple[str, str], ...]:
+        """Return deduplicated ``(cvmfs_id, description)`` close matches."""
+        query = name.strip().lower()
+        if not query or limit < 1:
+            return ()
+
+        conn = self._connect()
+        rows = conn.execute(
+            "SELECT cvmfs_id, biotools_id, name_lower, description "
+            "FROM tools ORDER BY citation_count DESC, cvmfs_id ASC"
+        ).fetchall()
+
+        key_to_pair: dict[str, tuple[str, str]] = {}
+        for row in rows:
+            pair = (str(row["cvmfs_id"]), str(row["description"]))
+            for key in (
+                str(row["cvmfs_id"]).lower(),
+                str(row["biotools_id"]).lower(),
+                str(row["name_lower"]),
+            ):
+                if key:
+                    key_to_pair.setdefault(key, pair)
+
+        close = get_close_matches(query, key_to_pair.keys(), n=limit * 3, cutoff=cutoff)
+        seen: set[str] = set()
+        out: list[tuple[str, str]] = []
+        for match_key in close:
+            pair = key_to_pair[match_key]
+            if pair[0] not in seen:
+                seen.add(pair[0])
+                out.append(pair)
+                if len(out) >= limit:
+                    break
+        return tuple(out)

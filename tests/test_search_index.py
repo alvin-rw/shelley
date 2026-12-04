@@ -686,3 +686,99 @@ def test_not_lookup_tool_finds_unknown(built_db: Path, query: str) -> None:
         assert got is None
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("method", ["search", "lookup_tool", "suggest"])
+def test_sqlite_missing_db_raises_file_not_found(tmp_path: Path, method: str) -> None:
+    index = sh_sqlite.SqliteSearchIndex(tmp_path / "missing.db")
+    with pytest.raises(FileNotFoundError):
+        getattr(index, method)("salmon")
+
+
+def test_lookup_tool_breaks_name_lower_ties_by_citations_and_id(
+    tmp_path: Path,
+) -> None:
+    rsec_path = tmp_path / "rsec_ties.json.gz"
+    galaxy_path = tmp_path / "galaxy_ties.json.gz"
+    db_path = tmp_path / "search_ties.db"
+
+    rsec_entries = [
+        {
+            "id": "star-low",
+            "name": "STAR",
+            "description": "Less-cited STAR",
+            "citation_count": 5,
+        },
+        {
+            "id": "star-high",
+            "name": "STAR",
+            "description": "Canonical STAR",
+            "citation_count": 10000,
+        },
+        {
+            "id": "dup-b",
+            "name": "DupTool",
+            "description": "B",
+            "citation_count": 0,
+        },
+        {
+            "id": "dup-a",
+            "name": "DupTool",
+            "description": "A",
+            "citation_count": 0,
+        },
+    ]
+    galaxy_entries = [
+        {"tool_name": e["id"], "tag": "1.0--0", "mtime": 1.0} for e in rsec_entries
+    ]
+    with gzip.open(rsec_path, "wt", encoding="utf-8") as f:
+        json.dump({"source_commit": "test", "entries": rsec_entries}, f)
+    with gzip.open(galaxy_path, "wt", encoding="utf-8") as f:
+        json.dump({"generated_at": "test", "entries": galaxy_entries}, f)
+
+    sh_build_index.build_index(
+        rsec_path, galaxy_path, db_path, generate_embeddings=False
+    )
+    index = sh_sqlite.SqliteSearchIndex(db_path)
+    try:
+        star = index.lookup_tool("star")
+        dup = index.lookup_tool("duptool")
+        assert star is not None
+        assert star.cvmfs_id == "star-high"
+        assert dup is not None
+        assert dup.cvmfs_id == "dup-a"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize(
+    ("query", "expect_id"),
+    [
+        ("salmn", "salmon"),
+        ("seura", "r-seurat"),
+        ("singlr", "bioconductor-singler"),
+    ],
+)
+def test_suggest_returns_deduplicated_close_matches(
+    built_db: Path, query: str, expect_id: str
+) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        got = index.suggest(query)
+        ids = [cid for cid, _ in got]
+        assert expect_id in ids
+        assert len(ids) == len(set(ids))
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("query", ["zzzzzzzzzz", "", "   "])
+def test_not_suggest_matches_unrelated_or_empty_query(
+    built_db: Path, query: str
+) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        got = index.suggest(query)
+        assert got == ()
+    finally:
+        index.close()
