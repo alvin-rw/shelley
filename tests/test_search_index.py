@@ -5,6 +5,7 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -203,6 +204,38 @@ RSEC_ENTRIES = [
         "tool_type": ["Web application"],
         "collection_id": [],
     },
+    {
+        "id": "macs",
+        "name": "MACS",
+        "biotools_id": "macs",
+        "description": "Model-based Analysis of ChIP-Seq",
+        "homepage": "https://github.com/macs3-project/MACS",
+        "license": "BSD-3-Clause",
+        "edam-operations": ["Peak calling"],
+        "edam-topics": ["ChIP-seq"],
+        "edam-inputs": [],
+        "edam-outputs": [],
+        "citation_count": 8000,
+        "language": ["Python"],
+        "tool_type": ["Command-line tool"],
+        "collection_id": [],
+    },
+    {
+        "id": "magic",
+        "name": "MAGIC",
+        "biotools_id": "magic",
+        "description": "Markov Affinity-based Graph Imputation of Cells",
+        "homepage": "https://github.com/KrishnaswamyLab/MAGIC",
+        "license": "GPL-2.0",
+        "edam-operations": ["Imputation"],
+        "edam-topics": ["Transcriptomics"],
+        "edam-inputs": [],
+        "edam-outputs": [],
+        "citation_count": 1100,
+        "language": ["Python"],
+        "tool_type": ["Library"],
+        "collection_id": [],
+    },
 ]
 
 GALAXY_ENTRIES = [
@@ -221,6 +254,8 @@ GALAXY_ENTRIES = [
     {"tool_name": "r-gdtools", "tag": "0.3.7--0", "mtime": 12.0},
     {"tool_name": "r-car", "tag": "3.1--0", "mtime": 13.0},
     {"tool_name": "perl-cgi", "tag": "4.59--0", "mtime": 14.0},
+    {"tool_name": "macs3", "tag": "3.0.1--0", "mtime": 15.0},
+    {"tool_name": "python-magic", "tag": "0.4.27--0", "mtime": 16.0},
     {"tool_name": "bin", "tag": None, "mtime": 1.0},
 ]
 
@@ -252,7 +287,7 @@ def test_build_index_writes_index_meta(built_db: Path) -> None:
     assert got["schema_version"] == "1"
     assert got["rsec_source_commit"] == "abc123"
     assert got["galaxy_generated_at"] == "2026-12-04T00:00:00Z"
-    assert got["tool_count"] == "8"
+    assert got["tool_count"] == "9"
     assert got["embedding_model"] == ""
     assert got["embedding_dim"] == "0"
 
@@ -261,6 +296,7 @@ def test_build_index_writes_index_meta(built_db: Path) -> None:
     ("cvmfs_id", "expect_biotools_id"),
     [
         ("gatk4", "gatk"),
+        ("macs3", "macs"),
         ("salmon", "salmon"),
         ("t_coffee", "t_coffee"),
         ("t-coffee", "t-coffee"),
@@ -291,6 +327,7 @@ def test_build_index_matches_expected_tools(
         "r-gdtools",
         "r-car",
         "perl-cgi",
+        "python-magic",
         "bin",
     ],
 )
@@ -341,3 +378,118 @@ def test_cli_require_embeddings_exits_when_unavailable(
     with pytest.raises(SystemExit) as exc:
         sh_build_index.main()
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("stripped", "entry"),
+    [
+        ("seurat", {"language": ["R"], "collection_id": [], "tool_type": []}),
+        ("foo", {"language": [], "collection_id": ["CRAN"], "tool_type": []}),
+        ("bar", {"language": [], "collection_id": ["BioConductor"], "tool_type": []}),
+        (
+            "foo",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": [],
+                "homepage": "https://cran.r-project.org/package=foo",
+                "description": "",
+            },
+        ),
+        (
+            "foo",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": [],
+                "homepage": "",
+                "description": "An R package for clustering",
+            },
+        ),
+        (
+            "seurat",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": [],
+                "homepage": "https://example.org",
+                "description": "Single-cell clustering toolkit",
+            },
+        ),
+    ],
+)
+def test_is_valid_r_match_accepts_r_entries(
+    stripped: str, entry: dict[str, Any]
+) -> None:
+    got = sh_build_index._is_valid_r_match(stripped, entry)
+    assert got is True
+
+
+@pytest.mark.parametrize(
+    ("stripped", "entry"),
+    [
+        (
+            "eggnog",
+            {
+                "language": ["R"],
+                "collection_id": [],
+                "tool_type": ["Database portal"],
+            },
+        ),
+        (
+            "giant",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": ["Web application"],
+            },
+        ),
+        (
+            "gdtools",
+            {
+                "language": ["Perl"],
+                "collection_id": [],
+                "tool_type": ["Command-line tool"],
+            },
+        ),
+        (
+            "gdtools",
+            {
+                "language": [],
+                "collection_id": ["gdtools"],
+                "tool_type": ["Command-line tool"],
+            },
+        ),
+        (
+            "car",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": [],
+                "homepage": "https://example.org/car",
+                "description": "Short tool",
+            },
+        ),
+        (
+            "magic",
+            {
+                "language": [],
+                "collection_id": [],
+                "tool_type": [],
+                "homepage": "https://example.org/magic",
+                "description": "A Python toolkit for genomics",
+            },
+        ),
+    ],
+)
+def test_not_is_valid_r_match_rejects_non_r_entries(
+    stripped: str, entry: dict[str, Any]
+) -> None:
+    got = sh_build_index._is_valid_r_match(stripped, entry)
+    assert got is False
+
+
+def test_build_index_sets_world_readable_permissions(built_db: Path) -> None:
+    got = built_db.stat().st_mode & 0o777
+    expect = 0o644
+    assert got == expect

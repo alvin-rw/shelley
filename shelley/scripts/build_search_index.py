@@ -193,7 +193,7 @@ def _is_valid_r_match(stripped: str, entry: dict[str, Any]) -> bool:
     collections = {str(col).lower() for col in entry.get("collection_id") or []}
     if "r" in languages or bool({"bioconductor", "cran"} & collections):
         return True
-    if languages:
+    if languages or collections:
         return False
 
     homepage = str(entry.get("homepage") or "").lower()
@@ -439,6 +439,7 @@ def build_index(
             conn.execute("VACUUM")
         finally:
             conn.close()
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, out_path)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
