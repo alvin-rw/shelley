@@ -32,7 +32,7 @@ SYSTEM_MODEL_CACHE_DIR = Path("/opt/uv/shelley-models")
 RRF_K = 25
 CITATION_BETA = 0.30
 VERSION_GAMMA = 0.35
-CANDIDATE_POOL = 100
+CANDIDATE_POOL = 250
 
 
 def embeddings_available() -> bool:
