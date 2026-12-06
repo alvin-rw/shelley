@@ -152,10 +152,10 @@ class QueryBenchmarkResult:
     top_semantic: tuple[RankedItem, ...]
     top_hybrid: tuple[RankedItem, ...]
     target_diags: tuple[TargetToolDiag, ...]
-    lexical_metrics: ModeMetrics
+    lexical_metrics: ModeMetrics | None
     semantic_metrics: ModeMetrics | None
     hybrid_metrics: ModeMetrics | None
-    lexical_ms: float
+    lexical_ms: float | None
     semantic_ms: float | None
     hybrid_ms: float | None
 
@@ -552,16 +552,23 @@ def classify_target_miss(
     hybrid_rank: int | None,
     top_k: int,
     has_semantic: bool,
+    has_lexical: bool = True,
 ) -> FailureReason:
     """Classify why a target tool missed ``top_k`` (or ``PASS`` if it succeeded)."""
     if not in_index:
         return "NOT_IN_INDEX"
 
-    primary_rank = hybrid_rank if has_semantic else lexical_rank
+    if has_semantic and has_lexical:
+        primary_rank = hybrid_rank
+    elif has_semantic:
+        primary_rank = semantic_rank
+    else:
+        primary_rank = lexical_rank
+
     if primary_rank is not None and primary_rank <= top_k:
         return "PASS"
 
-    if has_semantic:
+    if has_semantic and has_lexical:
         if not lexical_in_pool and not semantic_in_pool:
             if lexical_rank is None and semantic_rank is None:
                 return "LEX_ZERO_MATCH"
@@ -570,6 +577,11 @@ def classify_target_miss(
             return "LEX_ZERO_MATCH"
         if not lexical_in_pool:
             return "LEX_OUTSIDE_POOL"
+        if not semantic_in_pool:
+            return "SEM_OUTSIDE_POOL"
+        return "OUTRANKED_IN_RRF"
+
+    if has_semantic:
         if not semantic_in_pool:
             return "SEM_OUTSIDE_POOL"
         return "OUTRANKED_IN_RRF"
@@ -632,14 +644,20 @@ def evaluate_query(
     params: RankParams,
     *,
     top_k: int = 5,
+    include_lexical: bool = True,
     include_semantic: bool = True,
 ) -> QueryBenchmarkResult:
     """Evaluate a single ``BenchmarkCase`` across Lexical, Semantic, and Hybrid."""
-    t0 = time.perf_counter()
-    clauses, lexical_ranked = rank_lexical(corpus, case.query, params)
-    lexical_ms = (time.perf_counter() - t0) * 1000.0
+    clauses: list[str] = []
+    lexical_ranked: list[RankedItem] = []
+    lexical_ms: float | None = None
+    if include_lexical:
+        t0 = time.perf_counter()
+        clauses, lexical_ranked = rank_lexical(corpus, case.query, params)
+        lexical_ms = (time.perf_counter() - t0) * 1000.0
 
     run_semantic = include_semantic and corpus.has_semantic
+    run_hybrid = include_lexical and run_semantic
     semantic_ranked: list[RankedItem] = []
     hybrid_ranked: list[RankedItem] = []
     semantic_ms: float | None = None
@@ -650,6 +668,7 @@ def evaluate_query(
         semantic_ranked = rank_semantic(corpus, case.query, params)
         semantic_ms = (time.perf_counter() - t1) * 1000.0
 
+    if run_hybrid:
         t2 = time.perf_counter()
         hybrid_ranked = rank_hybrid(corpus, lexical_ranked, semantic_ranked, params)
         hybrid_ms = (time.perf_counter() - t2) * 1000.0
@@ -705,6 +724,7 @@ def evaluate_query(
             hybrid_rank=hyb_rank,
             top_k=top_k,
             has_semantic=run_semantic,
+            has_lexical=include_lexical,
         )
         diags.append(
             TargetToolDiag(
@@ -725,16 +745,18 @@ def evaluate_query(
             )
         )
 
-    lex_metrics = compute_metrics(lexical_ranked, resolved_targets, top_k)
+    lex_metrics = (
+        compute_metrics(lexical_ranked, resolved_targets, top_k)
+        if include_lexical
+        else None
+    )
     sem_metrics = (
         compute_metrics(semantic_ranked, resolved_targets, top_k)
         if run_semantic
         else None
     )
     hyb_metrics = (
-        compute_metrics(hybrid_ranked, resolved_targets, top_k)
-        if run_semantic
-        else None
+        compute_metrics(hybrid_ranked, resolved_targets, top_k) if run_hybrid else None
     )
 
     return QueryBenchmarkResult(
@@ -907,32 +929,43 @@ def render_report(
 
     for res in results:
         resolved_set = {d.cvmfs_id for d in res.target_diags if d.cvmfs_id is not None}
-        timing = f"lex {res.lexical_ms:.1f}ms"
-        if res.semantic_ms is not None and res.hybrid_ms is not None:
-            timing += f" | sem {res.semantic_ms:.1f}ms | rrf {res.hybrid_ms:.1f}ms"
+        has_lex = res.lexical_metrics is not None
+        has_sem = res.semantic_metrics is not None
+        has_hyb = res.hybrid_metrics is not None
+
+        timing_parts: list[str] = []
+        if res.lexical_ms is not None:
+            timing_parts.append(f"lex {res.lexical_ms:.1f}ms")
+        if res.semantic_ms is not None:
+            timing_parts.append(f"sem {res.semantic_ms:.1f}ms")
+        if res.hybrid_ms is not None:
+            timing_parts.append(f"rrf {res.hybrid_ms:.1f}ms")
+        timing = " | ".join(timing_parts)
         out.print(Rule(f"[bold]{res.query}[/bold]  ({timing})"))
-        out.print(f"[dim]FTS5 clauses: {', '.join(res.clauses) or '(none)'}[/dim]")
+        if has_lex:
+            out.print(f"[dim]FTS5 clauses: {', '.join(res.clauses) or '(none)'}[/dim]")
 
         top_table = Table(box=ROUNDED, title=f"Top-{top_k} Comparison")
         top_table.add_column("Rank", justify="right", no_wrap=True)
-        top_table.add_column("Lexical (score)")
-        if res.semantic_metrics is not None:
+        if has_lex:
+            top_table.add_column("Lexical (score)")
+        if has_sem:
             top_table.add_column("Semantic (cos)")
+        if has_hyb:
             top_table.add_column("Hybrid RRF (score)")
 
         for i in range(top_k):
-            lex_i = res.top_lexical[i] if i < len(res.top_lexical) else None
-            if res.semantic_metrics is not None:
+            top_cells = [f"#{i + 1}"]
+            if has_lex:
+                lex_i = res.top_lexical[i] if i < len(res.top_lexical) else None
+                top_cells.append(_fmt_item(lex_i, resolved_set))
+            if has_sem:
                 sem_i = res.top_semantic[i] if i < len(res.top_semantic) else None
+                top_cells.append(_fmt_item(sem_i, resolved_set))
+            if has_hyb:
                 hyb_i = res.top_hybrid[i] if i < len(res.top_hybrid) else None
-                top_table.add_row(
-                    f"#{i + 1}",
-                    _fmt_item(lex_i, resolved_set),
-                    _fmt_item(sem_i, resolved_set),
-                    _fmt_item(hyb_i, resolved_set),
-                )
-            else:
-                top_table.add_row(f"#{i + 1}", _fmt_item(lex_i, resolved_set))
+                top_cells.append(_fmt_item(hyb_i, resolved_set))
+            top_table.add_row(*top_cells)
         out.print(top_table)
 
         diag_table = Table(box=ROUNDED, title="Target Tool Diagnostics")
@@ -940,11 +973,13 @@ def render_report(
         diag_table.add_column("Resolved")
         diag_table.add_column("Cites", justify="right", no_wrap=True)
         diag_table.add_column("Vers", justify="right", no_wrap=True)
-        diag_table.add_column("Lex", justify="right", no_wrap=True)
-        diag_table.add_column("LexSc", justify="right", no_wrap=True)
-        if res.semantic_metrics is not None:
+        if has_lex:
+            diag_table.add_column("Lex", justify="right", no_wrap=True)
+            diag_table.add_column("LexSc", justify="right", no_wrap=True)
+        if has_sem:
             diag_table.add_column("Sem", justify="right", no_wrap=True)
             diag_table.add_column("Cos", justify="right", no_wrap=True)
+        if has_hyb:
             diag_table.add_column("RRF", justify="right", no_wrap=True)
             diag_table.add_column("RRFSc", justify="right", no_wrap=True)
         diag_table.add_column("Diagnosis")
@@ -956,16 +991,28 @@ def render_report(
                 d.cvmfs_id or "—",
                 str(d.citation_count) if d.in_index else "—",
                 str(d.version_count) if d.in_index else "—",
-                _fmt_rank(d.lexical_rank, d.lexical_in_pool),
-                f"{d.lexical_score:.3f}" if d.lexical_score is not None else "—",
             ]
-            if res.semantic_metrics is not None:
+            if has_lex:
+                row_cells.extend(
+                    [
+                        _fmt_rank(d.lexical_rank, d.lexical_in_pool),
+                        f"{d.lexical_score:.3f}"
+                        if d.lexical_score is not None
+                        else "—",
+                    ]
+                )
+            if has_sem:
                 row_cells.extend(
                     [
                         _fmt_rank(d.semantic_rank, d.semantic_in_pool),
                         f"{d.semantic_cosine:.3f}"
                         if d.semantic_cosine is not None
                         else "—",
+                    ]
+                )
+            if has_hyb:
+                row_cells.extend(
+                    [
                         f"#{d.hybrid_rank}" if d.hybrid_rank is not None else "—",
                         f"{d.hybrid_score:.4f}" if d.hybrid_score is not None else "—",
                     ]
@@ -1085,6 +1132,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--targets", type=str, default=None)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--no-semantic", action="store_true")
+    parser.add_argument(
+        "--no-lexical", "--semantic-only", action="store_true", dest="no_lexical"
+    )
     parser.add_argument("--use-query-embed", action="store_true")
     parser.add_argument("--bm25-weights", type=str, default="10.0,3.0,4.5,3.5,2.0")
     parser.add_argument("--coverage-exp", type=float, default=1.6)
@@ -1107,6 +1157,10 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--top-k must be >= 1")
     if args.candidate_pool < 1:
         parser.error("--candidate-pool must be >= 1")
+    if args.no_lexical and args.no_semantic:
+        parser.error("Cannot combine --no-lexical with --no-semantic")
+    if args.no_lexical and args.sweep:
+        parser.error("--sweep requires both lexical and semantic modes")
 
     try:
         bm25_weights = _parse_bm25_weights(args.bm25_weights)
@@ -1146,6 +1200,14 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(1)
 
     try:
+        if args.no_lexical and not corpus.has_semantic:
+            print(
+                "Error: --no-lexical / --semantic-only requires semantic embeddings "
+                "(shelley[embeddings] + precomputed vectors in search_index.db).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
         if args.sweep:
             sweep_rows = run_sweep(corpus, cases, params, top_k=args.top_k)
             if args.as_json:
@@ -1165,6 +1227,7 @@ def main(argv: list[str] | None = None) -> None:
                 case,
                 params,
                 top_k=args.top_k,
+                include_lexical=not args.no_lexical,
                 include_semantic=not args.no_semantic,
             )
             for case in cases

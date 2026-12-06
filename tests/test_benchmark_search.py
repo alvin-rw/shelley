@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from rich.console import Console
 
 from shelley.scripts import benchmark_search as sh_benchmark
 from shelley.scripts import build_search_index as sh_build_index
@@ -234,6 +235,48 @@ def test_compute_metrics_exact_values(
             ),
             "LEX_ZERO_MATCH",
         ),
+        (
+            dict(
+                in_index=True,
+                lexical_rank=None,
+                lexical_in_pool=False,
+                semantic_rank=3,
+                semantic_in_pool=True,
+                hybrid_rank=None,
+                top_k=5,
+                has_semantic=True,
+                has_lexical=False,
+            ),
+            "PASS",
+        ),
+        (
+            dict(
+                in_index=True,
+                lexical_rank=None,
+                lexical_in_pool=False,
+                semantic_rank=150,
+                semantic_in_pool=False,
+                hybrid_rank=None,
+                top_k=5,
+                has_semantic=True,
+                has_lexical=False,
+            ),
+            "SEM_OUTSIDE_POOL",
+        ),
+        (
+            dict(
+                in_index=True,
+                lexical_rank=None,
+                lexical_in_pool=False,
+                semantic_rank=12,
+                semantic_in_pool=True,
+                hybrid_rank=None,
+                top_k=5,
+                has_semantic=True,
+                has_lexical=False,
+            ),
+            "OUTRANKED_IN_RRF",
+        ),
     ],
 )
 def test_classify_target_miss_all_branches(
@@ -306,9 +349,50 @@ def test_evaluate_query_lexical_only_mode(vec_db: Path) -> None:
         )
         assert got.semantic_metrics is None
         assert got.hybrid_metrics is None
+        assert got.lexical_metrics is not None
         assert got.lexical_metrics.hits_at_k == 1
     finally:
         corpus.close()
+
+
+def test_evaluate_query_semantic_only_mode(vec_db: Path) -> None:
+    corpus = sh_benchmark.LoadedCorpus(
+        vec_db, load_vectors=True, embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0]
+    )
+    try:
+        case = sh_benchmark.BenchmarkCase(query="rnaseq", targets=("star",))
+        got = sh_benchmark.evaluate_query(
+            corpus, case, sh_benchmark.RankParams(), include_lexical=False
+        )
+        assert got.lexical_metrics is None
+        assert got.hybrid_metrics is None
+        assert got.lexical_ms is None
+        assert got.semantic_metrics is not None
+        assert got.semantic_metrics.hits_at_k == 1
+        assert got.target_diags[0].failure_reason == "PASS"
+
+        console = Console(record=True, width=120)
+        sh_benchmark.render_report([got], top_k=5, console=console)
+        rendered = console.export_text()
+        assert "Semantic (cos)" in rendered
+        assert "Lexical (score)" not in rendered
+        assert "Hybrid RRF (score)" not in rendered
+    finally:
+        corpus.close()
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--no-lexical", "--no-semantic"],
+        ["--semantic-only", "--no-semantic"],
+        ["--no-lexical", "--sweep"],
+    ],
+)
+def test_not_main_accepts_conflicting_mode_flags(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as exc_info:
+        sh_benchmark.main(argv)
+    assert exc_info.value.code == 2
 
 
 @pytest.mark.parametrize(
