@@ -1135,3 +1135,58 @@ def test_compute_embeddings_preserves_row_order_when_length_sorted(
     assert len(blobs) == 3
     vals = [struct.unpack("<4e", b)[1] for b in blobs]
     assert vals[0] < vals[1] < vals[2]
+
+
+def test_sqlite_search_apply_popularity_adds_citation_and_version_boost(
+    built_db: Path,
+) -> None:
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    try:
+        with_pop = index.search("salmon", limit=5, apply_popularity=True)
+        without_pop = index.search("salmon", limit=5, apply_popularity=False)
+    finally:
+        index.close()
+
+    assert with_pop[0].cvmfs_id == "salmon"
+    assert without_pop[0].cvmfs_id == "salmon"
+    assert without_pop[0].score == pytest.approx(1.0, abs=1e-6)
+    assert with_pop[0].score > 1.0
+
+
+def test_hybrid_search_does_not_apply_popularity_in_lexical_stage(
+    built_db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conn = sqlite3.connect(built_db)
+    blob = struct.pack("<4e", 1.0, 0.0, 0.0, 0.0)
+    conn.execute("UPDATE tools SET embedding = ?", (blob,))
+    conn.commit()
+    conn.close()
+
+    index = sh_sqlite.SqliteSearchIndex(built_db)
+    seen_apply_popularity: list[bool] = []
+    real_search = index.search
+
+    def recording_search(
+        query: str,
+        limit: int | None = 5,
+        *,
+        apply_popularity: bool = True,
+    ) -> list[sh_sqlite.SearchHit]:
+        seen_apply_popularity.append(apply_popularity)
+        return real_search(query, limit=limit, apply_popularity=apply_popularity)
+
+    monkeypatch.setattr(index, "search", recording_search)
+    engine = sh_embeddings.HybridSearchEngine(
+        lexical=index, embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0]
+    )
+    try:
+        hits = engine.search("salmon", limit=5)
+        assert hits
+        assert engine.last_mode == "hybrid"
+    finally:
+        engine.close()
+
+    got = seen_apply_popularity
+    expect = [False]
+    assert got == expect

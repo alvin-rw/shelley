@@ -404,9 +404,13 @@ def load_spec(path: Path) -> list[BenchmarkCase]:
 
 
 def rank_lexical(
-    corpus: LoadedCorpus, query: str, params: RankParams
+    corpus: LoadedCorpus,
+    query: str,
+    params: RankParams,
+    *,
+    apply_popularity: bool = True,
 ) -> tuple[list[str], list[RankedItem]]:
-    """Return ``(clauses, full_ranked_items)`` for Lexical FTS5 BM25 + citations."""
+    """Return ``(clauses, full_ranked_items)`` for Lexical FTS5 BM25 (+ optional popularity)."""
     clauses = build_fts_clauses(normalise_query(query))
     if not clauses:
         return [], []
@@ -451,11 +455,14 @@ def rank_lexical(
         matched = clause_counts.get(rid, 1)
         coverage = (matched / total_clauses) ** params.coverage_exp
         bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
-        score = coverage * (
-            bm25_norm
-            + params.lex_citation_weight * math.log10(1 + tool.citation_count)
-            + params.lex_version_weight * math.log10(1 + tool.version_count)
-        )
+        if apply_popularity:
+            score = coverage * (
+                bm25_norm
+                + params.lex_citation_weight * math.log10(1 + tool.citation_count)
+                + params.lex_version_weight * math.log10(1 + tool.version_count)
+            )
+        else:
+            score = coverage * bm25_norm
         scored.append((tool, score))
 
     scored.sort(key=lambda pair: (-round(pair[1], 6), pair[0].cvmfs_id))
@@ -669,8 +676,13 @@ def evaluate_query(
         semantic_ms = (time.perf_counter() - t1) * 1000.0
 
     if run_hybrid:
+        _, hybrid_lexical_ranked = rank_lexical(
+            corpus, case.query, params, apply_popularity=False
+        )
         t2 = time.perf_counter()
-        hybrid_ranked = rank_hybrid(corpus, lexical_ranked, semantic_ranked, params)
+        hybrid_ranked = rank_hybrid(
+            corpus, hybrid_lexical_ranked, semantic_ranked, params
+        )
         hybrid_ms = (time.perf_counter() - t2) * 1000.0
 
     lex_map = {item.cvmfs_id: item for item in lexical_ranked}
@@ -832,7 +844,9 @@ def run_sweep(
         tuple[BenchmarkCase, set[str], list[RankedItem], list[RankedItem]]
     ] = []
     for case in cases:
-        _, lex_ranked = rank_lexical(corpus, case.query, base_params)
+        _, lex_ranked = rank_lexical(
+            corpus, case.query, base_params, apply_popularity=False
+        )
         sem_ranked = rank_semantic(corpus, case.query, base_params)
         resolved = {
             rec.cvmfs_id

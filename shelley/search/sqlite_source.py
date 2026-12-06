@@ -184,8 +184,14 @@ class SqliteSearchIndex:
         rows = conn.execute("SELECT key, value FROM index_meta").fetchall()
         return {str(r["key"]): str(r["value"]) for r in rows}
 
-    def search(self, query: str, limit: int | None = 5) -> list[SearchHit]:
-        """Search tools using coordination-weighted FTS5 BM25 + citation tie-breaking."""
+    def search(
+        self,
+        query: str,
+        limit: int | None = 5,
+        *,
+        apply_popularity: bool = True,
+    ) -> list[SearchHit]:
+        """Search tools using coordination-weighted FTS5 BM25 (+ optional popularity boost)."""
         clauses = build_fts_clauses(normalise_query(query))
         if not clauses:
             return []
@@ -227,13 +233,16 @@ class SqliteSearchIndex:
             matched = clause_counts.get(rowid, 1)
             coverage = (matched / total_clauses) ** 1.6
             bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
-            citations = max(0, int(row["citation_count"] or 0))
-            versions = max(0, int(row["version_count"] or 0))
-            score = coverage * (
-                bm25_norm
-                + LEX_CITATION_WEIGHT * math.log10(1 + citations)
-                + LEX_VERSION_WEIGHT * math.log10(1 + versions)
-            )
+            if apply_popularity:
+                citations = max(0, int(row["citation_count"] or 0))
+                versions = max(0, int(row["version_count"] or 0))
+                score = coverage * (
+                    bm25_norm
+                    + LEX_CITATION_WEIGHT * math.log10(1 + citations)
+                    + LEX_VERSION_WEIGHT * math.log10(1 + versions)
+                )
+            else:
+                score = coverage * bm25_norm
             hits.append(_row_to_hit(row, score=score))
 
         hits.sort(key=lambda h: (-round(h.score, 6), h.cvmfs_id))

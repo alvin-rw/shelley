@@ -259,7 +259,9 @@ class HybridSearchEngine:
             self.last_mode = "lexical"
             return self.lexical.search(query, limit=limit)
 
-        lexical_hits = self.lexical.search(query, limit=CANDIDATE_POOL)
+        lexical_hits = self.lexical.search(
+            query, limit=CANDIDATE_POOL, apply_popularity=False
+        )
         bm25_ranks: dict[int, int] = {
             hit.rowid: rank for rank, hit in enumerate(lexical_hits, start=1)
         }
