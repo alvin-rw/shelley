@@ -18,8 +18,34 @@ from shelley.utils.globals import DATA_DIR
 
 DEFAULT_DB_PATH = DATA_DIR / "search_index.db"
 
+DEFAULT_BM25_WEIGHTS: tuple[float, float, float, float, float] = (
+    10.0,
+    3.0,
+    4.5,
+    3.5,
+    2.0,
+)
+DEFAULT_COVERAGE_EXP = 1.6
 LEX_CITATION_WEIGHT = 0.07
 LEX_VERSION_WEIGHT = 0.07
+
+
+@dataclass(frozen=True)
+class LexicalConfig:
+    """Tunable parameters for coordination-weighted FTS5 BM25 search."""
+
+    bm25_weights: tuple[float, float, float, float, float] = DEFAULT_BM25_WEIGHTS
+    coverage_exp: float = DEFAULT_COVERAGE_EXP
+    citation_weight: float = LEX_CITATION_WEIGHT
+    version_weight: float = LEX_VERSION_WEIGHT
+
+    def __post_init__(self) -> None:
+        if len(self.bm25_weights) != 5 or not all(
+            math.isfinite(w) for w in self.bm25_weights
+        ):
+            raise ValueError(
+                f"bm25_weights must be 5 finite floats, got {self.bm25_weights!r}"
+            )
 
 _ALL_STOP_WORDS: frozenset[str] = frozenset().union(*STOP_WORDS.values())
 _TOKEN_CLEAN_RE = re.compile(r"[^\w\s\-]")
@@ -151,8 +177,14 @@ def _name_variants(name: str) -> list[str]:
 class SqliteSearchIndex:
     """Read-only SQLite FTS5 search engine backed by ``search_index.db``."""
 
-    def __init__(self, db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path | None = None,
+        *,
+        config: LexicalConfig | None = None,
+    ) -> None:
         self.db_path = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+        self.config = config if config is not None else LexicalConfig()
         self._conn: sqlite3.Connection | None = None
 
     def _connect(self) -> sqlite3.Connection:
@@ -183,8 +215,10 @@ class SqliteSearchIndex:
         limit: int | None = 5,
         *,
         apply_popularity: bool = True,
+        config: LexicalConfig | None = None,
     ) -> list[SearchHit]:
         """Search tools using coordination-weighted FTS5 BM25 (+ optional popularity boost)."""
+        cfg = config if config is not None else self.config
         clauses = build_fts_clauses(normalise_query(query))
         if not clauses:
             return []
@@ -200,12 +234,13 @@ class SqliteSearchIndex:
         if not clause_counts:
             return []
 
+        w_sql = ", ".join(f"{float(w)}" for w in cfg.bm25_weights)
         combined_query = " OR ".join(clauses)
         rows = conn.execute(
             f"""
             SELECT
                 {_SELECT_COLUMNS},
-                -bm25(tools_fts, 10.0, 3.0, 4.5, 3.5, 2.0) AS raw_bm25
+                -bm25(tools_fts, {w_sql}) AS raw_bm25
             FROM tools_fts
             JOIN tools t ON t.rowid = tools_fts.rowid
             WHERE tools_fts MATCH ?
@@ -224,15 +259,15 @@ class SqliteSearchIndex:
         for row, raw_bm25 in zip(rows, raw_scores, strict=True):
             rowid = int(row["rowid"])
             matched = clause_counts.get(rowid, 1)
-            coverage = (matched / total_clauses) ** 1.6
+            coverage = (matched / total_clauses) ** cfg.coverage_exp
             bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
             if apply_popularity:
                 citations = max(0, int(row["citation_count"] or 0))
                 versions = max(0, int(row["version_count"] or 0))
                 score = coverage * (
                     bm25_norm
-                    + LEX_CITATION_WEIGHT * math.log10(1 + citations)
-                    + LEX_VERSION_WEIGHT * math.log10(1 + versions)
+                    + cfg.citation_weight * math.log10(1 + citations)
+                    + cfg.version_weight * math.log10(1 + versions)
                 )
             else:
                 score = coverage * bm25_norm

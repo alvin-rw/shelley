@@ -1360,3 +1360,43 @@ def test_not_hybrid_embed_query_fails_when_query_embed_absent(
     got_vec = engine._embed_query("align rnaseq reads")
     assert got_vec == [1.0, 0.0, 0.0, 0.0]
     assert calls == ["embed:align rnaseq reads"]
+
+
+def test_lexical_config_overrides_scoring_on_init_and_per_call(
+    built_db: Path,
+) -> None:
+    init_cfg = sh_sqlite.LexicalConfig(citation_weight=0.5, version_weight=0.0)
+    call_cfg = sh_sqlite.LexicalConfig(
+        bm25_weights=(1.0, 1.0, 1.0, 1.0, 1.0),
+        coverage_exp=0.0,
+        citation_weight=0.0,
+        version_weight=0.0,
+    )
+    index = sh_sqlite.SqliteSearchIndex(built_db, config=init_cfg)
+    try:
+        from_init = index.search("salmon", limit=5)
+        from_call = index.search("salmon", limit=5, config=call_cfg)
+    finally:
+        index.close()
+
+    expect_init = 1.0 + 0.5 * math.log10(1 + 6039)
+    assert from_init[0].cvmfs_id == "salmon"
+    assert from_init[0].score == pytest.approx(expect_init, rel=1e-6)
+    assert from_call[0].cvmfs_id == "salmon"
+    assert from_call[0].score == pytest.approx(1.0, abs=1e-6)
+    assert index.config == init_cfg
+
+
+@pytest.mark.parametrize(
+    "bad_weights",
+    [
+        (10.0, 3.0, 4.5),
+        (10.0, 3.0, 4.5, 3.5, float("nan")),
+        (10.0, 3.0, 4.5, 3.5, float("inf")),
+    ],
+)
+def test_not_lexical_config_accepts_invalid_bm25_weights(
+    bad_weights: Any,
+) -> None:
+    with pytest.raises(ValueError, match="bm25_weights"):
+        sh_sqlite.LexicalConfig(bm25_weights=bad_weights)
