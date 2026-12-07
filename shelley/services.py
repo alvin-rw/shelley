@@ -165,6 +165,12 @@ def build_resolved(
 # ---------------------------------------------------------------------- find / search
 
 _DEFAULT_INDEX: HybridSearchEngine | None = None
+_LAST_SEARCH_MODE: str = "lexical"
+
+
+def last_search_mode() -> str:
+    """Return the search mode (``'hybrid'`` or ``'lexical'``) used by the last ``search()`` call."""
+    return _LAST_SEARCH_MODE
 
 
 def get_default_search_index() -> HybridSearchEngine:
@@ -282,6 +288,7 @@ def search(
     ``cvmfs_id`` names. A custom ``MetadataSource`` is searched on a filtered copy so
     the caller's ``source.entries`` is never mutated.
     """
+    global _LAST_SEARCH_MODE
     if source is None or isinstance(source, (SqliteSearchIndex, HybridSearchEngine)):
         index: SqliteSearchIndex | HybridSearchEngine | None = (
             source
@@ -300,7 +307,12 @@ def search(
             ]
             if limit is not None:
                 hits = hits[:limit]
+        _LAST_SEARCH_MODE = (
+            index.last_mode if isinstance(index, HybridSearchEngine) else "lexical"
+        )
         return [(h.cvmfs_id, h.description) for h in hits]
+
+    _LAST_SEARCH_MODE = "lexical"
 
     view = copy.copy(source)
     if catalogue is not None:

@@ -438,6 +438,51 @@ def test_run_search_missing_index_renders_error_panel(monkeypatch, capsys):
     assert "shelley-build-index" in out
 
 
+@pytest.mark.parametrize(
+    ("emb_installed", "expect_fragment"),
+    [
+        (False, "shelley[embeddings]"),
+        (True, "falling back to lexical-only search"),
+    ],
+)
+def test_run_search_shows_lexical_mode_and_warning(
+    emb_installed, expect_fragment, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        discovery.services,
+        "search",
+        lambda query, source=None, catalogue=None, limit=5: [
+            ("gatk4", "Genome Analysis Toolkit")
+        ],
+    )
+    monkeypatch.setattr(discovery.services, "last_search_mode", lambda: "lexical")
+    monkeypatch.setattr(discovery, "embeddings_available", lambda: emb_installed)
+
+    got = discovery.run_search(["variant", "calling"])
+    out = capsys.readouterr().out
+    assert got == 0
+    assert "Mode: lexical" in out
+    assert expect_fragment in out
+
+
+def test_not_run_search_warns_in_hybrid_mode(monkeypatch, capsys):
+    monkeypatch.setattr(
+        discovery.services,
+        "search",
+        lambda query, source=None, catalogue=None, limit=5: [
+            ("gatk4", "Genome Analysis Toolkit")
+        ],
+    )
+    monkeypatch.setattr(discovery.services, "last_search_mode", lambda: "hybrid")
+    monkeypatch.setattr(discovery, "embeddings_available", lambda: True)
+
+    got = discovery.run_search(["variant", "calling"])
+    out = capsys.readouterr().out
+    assert got == 0
+    assert "Mode: hybrid" in out
+    assert "lexical-only" not in out
+
+
 # ------------------------------------------------------------------ SQLite services
 INDEX_EXTRA = [
     ("r-seurat", "5.0.1--r43h0_0"),
@@ -561,6 +606,7 @@ def test_search_accepts_hybrid_engine(index):
     got = [cid for cid, _ in services.search("alignment", engine)]
     expect = ["star", "samtools"]
     assert got == expect
+    assert services.last_search_mode() == "lexical"
 
 
 def test_not_search_mutates_metadata_source_entries(catalogue):
