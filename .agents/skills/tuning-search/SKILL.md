@@ -17,9 +17,12 @@ or benchmark script.
 
 1. **Single source of truth:** Production search (`shelley/search/sqlite_source.py`,
    `shelley/search/embeddings.py`, `shelley/scripts/build_search_index.py`) owns
-   all ranking formulas, default constants/configs, tie-breaking rules, and
-   query-embedding behaviour. `shelley/scripts/benchmark_search.py` must always
-   execute or mirror production logic identically when no CLI override is given.
+   all ranking formulas, frozen config dataclasses (`LexicalConfig`,
+   `HybridConfig`), tie-breaking rules, and composable stages
+   (`SqliteSearchIndex.search()`, `HybridSearchEngine.rank_semantic()`,
+   `fuse_rrf()`). `shelley/scripts/benchmark_search.py` invokes those production
+   primitives directly and derives all defaults from `HybridConfig()` /
+   `LexicalConfig()`.
 2. **Zero ML dependencies on the standard path:** `numpy` and `fastembed` stay
    strictly lazy-imported inside `shelley/search/embeddings.py` and
    `shelley/scripts/build_search_index.py`. Standard `shelley` installs must
@@ -92,17 +95,19 @@ Update every affected layer together:
     rebuild `shelley/data/search_index.db` via:
     `uv run shelley-build-index --require-embeddings`
 - **Lexical engine** (`shelley/search/sqlite_source.py`):
-  - Keep BM25 weights, `coverage_exp`, `LEX_CITATION_WEIGHT`, `LEX_VERSION_WEIGHT`,
-    and `_SYNONYM_GROUPS` clean and well-tested.
+  - Keep `LexicalConfig` defaults (`bm25_weights`, `coverage_exp`,
+    `citation_weight`, `version_weight`) and `_SYNONYM_GROUPS` clean and
+    well-tested.
 - **Hybrid engine** (`shelley/search/embeddings.py`):
-  - Expose tunable parameters as named module constants (or frozen config
-    dataclass fields) and constructor parameters.
+  - Keep tunable parameters on `HybridConfig` (with module-constant aliases) and
+    keep `rank_semantic()` + `fuse_rrf()` composable for both production and
+    benchmark sweeps.
 - **Benchmark parity** (`shelley/scripts/benchmark_search.py`):
-  - Import defaults directly from production modules — never hardcode duplicate
-    numbers.
-  - Ensure `rank_lexical`, `rank_semantic`, `rank_hybrid`, `evaluate_query`, and
-    `run_sweep` execute the exact same rules (similarity cutoff, `query_embed`,
-    tie-breaking, popularity decoupling) as production.
+  - Never re-implement SQL/BM25, vector loading, cosine scoring, or RRF math in
+    `benchmark_search.py` — delegate to `SqliteSearchIndex.search()`,
+    `HybridSearchEngine.rank_semantic()`, and `fuse_rrf()`.
+  - If you add a new field to `LexicalConfig` or `HybridConfig`, wire it into
+    `RankParams`, `to_lexical_config()` / `to_hybrid_config()`, and CLI flags.
 - **CLI surface** (`shelley/services.py`, `shelley/client/discovery.py`, `shelley/utils/render.py`):
   - Keep mode reporting (`Mode: hybrid` / `Mode: lexical`), lexical fallback
     warnings, and Rich markup escaping (e.g. `shelley\[embeddings]`) intact.

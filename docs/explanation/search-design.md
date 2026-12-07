@@ -50,3 +50,7 @@ When installed with `shelley[embeddings]` (`numpy` + CPU-only `fastembed`), `Hyb
   $$\text{score}(d) = \left(\frac{1.0}{25 + \text{rank}_{\text{lex}}(d)} + \frac{1.0}{25 + \text{rank}_{\text{sem}}(d)}\right) \cdot \left(1 + 0.30 \cdot \log_{10}(1 + \text{citation\_count}(d)) + 0.35 \cdot \log_{10}(1 + \text{version\_count}(d))\right)$$
 
   When `shelley[embeddings]` is absent, `embedding` is `NULL`, or offline ONNX loading fails, search falls back automatically to Lexical-only mode and `shelley search` displays a warning along with the active mode (`Mode: hybrid` or `Mode: lexical`).
+
+## Shared production & benchmark primitives
+
+All tunable search defaults live in two frozen production dataclasses — `LexicalConfig` (`shelley/search/sqlite_source.py`) and `HybridConfig` (`shelley/search/embeddings.py`). Both `HybridSearchEngine.search()` and the developer benchmark harness (`shelley/scripts/benchmark_search.py`) execute the exact same composable stages (`SqliteSearchIndex.search()`, `HybridSearchEngine.rank_semantic()`, and `fuse_rrf()`), with benchmark CLI flags overriding config fields only when explicitly supplied.
