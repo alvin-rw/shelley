@@ -281,7 +281,7 @@ class LoadedCorpus:
                 name=str(r["name"]),
                 description=str(r["description"]),
                 citation_count=max(0, int(r["citation_count"] or 0)),
-                version_count=max(1, int(r["version_count"] or 1)),
+                version_count=max(0, int(r["version_count"] or 0)),
             )
             self.tools_by_rowid[rec.rowid] = rec
             self.rowid_by_cvmfs[rec.cvmfs_id.lower()] = rec.rowid

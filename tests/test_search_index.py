@@ -1190,3 +1190,30 @@ def test_hybrid_search_does_not_apply_popularity_in_lexical_stage(
     got = seen_apply_popularity
     expect = [False]
     assert got == expect
+
+
+def test_group_cvmfs_entries_counts_only_release_versions() -> None:
+    entries = [
+        {"tool_name": "trinity", "tag": "2.15.1--h0_0", "mtime": 10.0},
+        {"tool_name": "trinity", "tag": "v2.15.1--h1_1", "mtime": 15.0},
+        {"tool_name": "trinity", "tag": "2.14.0--h0_0", "mtime": 5.0},
+        {"tool_name": "trinity", "tag": "latest", "mtime": 20.0},
+        {"tool_name": "trinity", "tag": "broken---2.5.1--0", "mtime": 2.0},
+        {"tool_name": "trinity", "tag": "date.2011_11_26--0", "mtime": 1.0},
+        {"tool_name": "trinity", "tag": "_1.1--0", "mtime": 1.0},
+    ]
+    grouped = sh_build_index._group_cvmfs_entries(entries)
+    got = grouped["trinity"].version_count
+    expect = 2
+    assert got == expect
+
+
+def test_not_group_cvmfs_entries_counts_non_release_only_tool() -> None:
+    entries = [
+        {"tool_name": "oddtool", "tag": "latest", "mtime": 10.0},
+        {"tool_name": "oddtool", "tag": "broken", "mtime": 5.0},
+    ]
+    grouped = sh_build_index._group_cvmfs_entries(entries)
+    got = grouped["oddtool"].version_count
+    expect = 0
+    assert got == expect

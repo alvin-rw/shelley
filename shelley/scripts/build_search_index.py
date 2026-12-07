@@ -168,7 +168,9 @@ def _group_cvmfs_entries(entries: list[dict[str, Any]]) -> dict[str, CvmfsToolSu
             key,
             {"cvmfs_id": str(tool_name), "versions": set(), "latest_mtime": 0.0},
         )
-        bucket["versions"].add(Tag(str(tag_raw)).version)
+        tag = Tag(str(tag_raw))
+        if tag.is_release:
+            bucket["versions"].add(tag.version)
         mtime = float(entry.get("mtime") or 0.0)
         if mtime > bucket["latest_mtime"]:
             bucket["latest_mtime"] = mtime
@@ -176,7 +178,7 @@ def _group_cvmfs_entries(entries: list[dict[str, Any]]) -> dict[str, CvmfsToolSu
     return {
         key: CvmfsToolSummary(
             cvmfs_id=data["cvmfs_id"],
-            version_count=max(1, len(data["versions"])),
+            version_count=len(data["versions"]),
             latest_mtime=data["latest_mtime"],
         )
         for key, data in grouped.items()
