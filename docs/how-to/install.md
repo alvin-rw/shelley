@@ -100,7 +100,7 @@ sudo env UV_TOOL_DIR=/opt/uv/tools UV_TOOL_BIN_DIR=/usr/local/bin \
 
 ### Optional semantic search (`shelley[embeddings]`)
 
-By default, `shelley` installs with zero ML dependencies and runs fast, deterministic lexical search (FTS5 BM25 + citation tie-breaking). To enable hybrid semantic + lexical search for conversational or paraphrased natural-language queries, install the optional `embeddings` extra (`numpy` + CPU-only `fastembed`):
+By default, `shelley` installs with zero ML dependencies and runs fast, deterministic lexical search (FTS5 BM25 + citation and CVMFS release version boosts). To enable hybrid semantic + lexical search for conversational or paraphrased natural-language queries, install the optional `embeddings` extra (`numpy` + CPU-only `fastembed`):
 
 - **System-wide (BioShell VM):**
 

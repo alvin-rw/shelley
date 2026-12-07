@@ -1,4 +1,4 @@
-"""Lexical SQLite FTS5 search engine with coordination-weighted BM25 and citation boost.
+"""Lexical SQLite FTS5 search engine with coordination-weighted BM25 and popularity boost.
 
 Uses stdlib ``sqlite3`` only (zero third-party dependencies) against the
 pre-built, read-only ``search_index.db``.

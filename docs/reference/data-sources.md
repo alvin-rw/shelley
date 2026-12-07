@@ -232,7 +232,7 @@ Pre-built read-only SQLite database generated locally from `rsec_meta.json.gz` a
 
 Tables:
 - `index_meta (key TEXT PRIMARY KEY, value TEXT)`: provenance and versioning (`schema_version`, `generated_at`, `rsec_source_commit`, `galaxy_generated_at`, `tool_count`, `embedding_model`, `embedding_dim`).
-- `tools`: joined CVMFS + RSEC records (`cvmfs_id`, `biotools_id`, `name`, `name_lower`, `description`, `homepage`, `license`, `edam_operations`, `edam_topics`, `edam_inputs`, `edam_outputs`, `version_count`, `citation_count`, `latest_mtime`, `embedding`).
+- `tools`: joined CVMFS + RSEC records (`cvmfs_id`, `biotools_id`, `name`, `name_lower`, `description`, `homepage`, `license`, `edam_operations`, `edam_topics`, `edam_inputs`, `edam_outputs`, `version_count` of distinct release tags, `citation_count`, `latest_mtime`, `embedding`).
 - `tools_fts`: external-content FTS5 virtual table (`tokenize='porter unicode61'`) indexing `name`, `cvmfs_id`, `edam_operations`, `edam_topics`, and `description`.
 
 ---

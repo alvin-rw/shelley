@@ -38,9 +38,9 @@ shelley search <query> [-n N]
 | `query` | string | Yes | Keywords or description |
 | `-n N`, `--limit N` | int | No | Maximum results to return (default: `5`) |
 
-Ranked search across CVMFS-available tools in `search_index.db` using coordination-weighted FTS5 BM25 over `name`, `cvmfs_id`, `edam_operations`, `edam_topics`, and `description`, with Europe PMC citation tie-breaking.
+Ranked search across CVMFS-available tools in `search_index.db`. When `shelley[embeddings]` is installed, runs **hybrid** search (fusing top 250 FTS5 BM25 and top 250 `BAAI/bge-small-en-v1.5` semantic candidates via RRF with cosine similarity `>= 0.45`, boosted by Europe PMC citation count and CVMFS release version count). On standard installs without `shelley[embeddings]`, falls back with a warning to **lexical** mode (coordination-weighted FTS5 BM25 over `name`, `cvmfs_id`, `edam_operations`, `edam_topics`, and `description`, with citation and release version boosts).
 
-**Returns:** Top `N` matching tools with installable `cvmfs_id`s and descriptions (paginated in pages of 10 when `N > 10`).
+**Returns:** Top `N` matching tools with installable `cvmfs_id`s, descriptions, and active search mode (`Mode: hybrid` or `Mode: lexical`), paginated in pages of 10 when `N > 10`.
 
 ---
 

@@ -53,14 +53,16 @@ shelley search "adapter trimming" --limit 20
 
 ### Tips for better results
 
-`shelley search` uses coordination-weighted BM25 ranking with bioinformatics synonym expansion and Europe PMC citation tie-breaking: **adding specific keywords narrows and sharpens the top results** rather than expanding them.
+`shelley search` runs in **hybrid mode** when `shelley[embeddings]` is installed (combining coordination-weighted FTS5 BM25 with semantic embeddings via Reciprocal Rank Fusion, plus Europe PMC citation and CVMFS release version boosts) and automatically falls back to **lexical-only mode** (FTS5 BM25 + citation/version boosts, with a warning) on standard installs. The active mode (`Mode: hybrid` or `Mode: lexical`) is shown below the results table.
 
-| Avoid | Better |
+In both modes, **adding specific keywords narrows and sharpens the top results** rather than expanding them. Concise domain terms work best in lexical-only mode, while hybrid mode (`shelley[embeddings]`) also handles conversational natural-language queries:
+
+| Lexical-only (prefer specific terms) | Hybrid (`shelley[embeddings]`) also handles |
 |---|---|
-| `"check if my fastq data is good"` | `"genomics quality"` |
-| `"tool that finds where mutations are"` | `"variant calling"` |
-| `"assembling a genome from scratch"` | `"bacterial genome assembly"` |
-| `"single cell"` | `"scrnaseq clustering"` |
+| `"genomics quality"` | `"check if my fastq data is good"` |
+| `"variant calling"` | `"tool that finds where mutations are"` |
+| `"bacterial genome assembly"` | `"assembling a bacterial genome from scratch"` |
+| `"scrnaseq clustering"` | `"cluster and annotate single-cell rnaseq"` |
 
 ### Notes
 
