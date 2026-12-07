@@ -12,15 +12,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import math
 import sqlite3
-import struct
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,22 +29,18 @@ from rich.rule import Rule
 from rich.table import Table
 
 from shelley.search.embeddings import (
-    CANDIDATE_POOL,
-    CITATION_BETA,
-    EMBEDDING_MODEL,
-    LEXICAL_WEIGHT,
-    RRF_K,
-    SEMANTIC_MIN_SIMILARITY,
-    SEMANTIC_WEIGHT,
-    VERSION_GAMMA,
+    HybridConfig,
+    HybridSearchEngine,
     embeddings_available,
-    resolve_model_cache,
+    fuse_rrf,
 )
 from shelley.search.sqlite_source import (
+    _SELECT_COLUMNS,
     DEFAULT_DB_PATH,
-    LEX_CITATION_WEIGHT,
-    LEX_VERSION_WEIGHT,
+    LexicalConfig,
+    SearchHit,
     SqliteSearchIndex,
+    _row_to_hit,
     build_fts_clauses,
     normalise_query,
 )
@@ -85,22 +79,51 @@ class ToolRecord:
     version_count: int
 
 
+_DEFAULT_HYBRID = HybridConfig()
+_DEFAULT_LEXICAL = _DEFAULT_HYBRID.lexical
+
+
 @dataclass(frozen=True)
 class RankParams:
     """Tunable parameters for lexical, semantic, and hybrid RRF evaluation."""
 
-    bm25_weights: tuple[float, float, float, float, float] = (10.0, 3.0, 4.5, 3.5, 2.0)
-    coverage_exp: float = 1.6
-    lex_citation_weight: float = LEX_CITATION_WEIGHT
-    lex_version_weight: float = LEX_VERSION_WEIGHT
-    rrf_k: int = RRF_K
-    citation_beta: float = CITATION_BETA
-    version_gamma: float = VERSION_GAMMA
-    lex_weight: float = LEXICAL_WEIGHT
-    sem_weight: float = SEMANTIC_WEIGHT
-    candidate_pool: int = CANDIDATE_POOL
-    min_similarity: float = SEMANTIC_MIN_SIMILARITY
-    use_query_embed: bool = True
+    bm25_weights: tuple[float, float, float, float, float] = (
+        _DEFAULT_LEXICAL.bm25_weights
+    )
+    coverage_exp: float = _DEFAULT_LEXICAL.coverage_exp
+    lex_citation_weight: float = _DEFAULT_LEXICAL.citation_weight
+    lex_version_weight: float = _DEFAULT_LEXICAL.version_weight
+    rrf_k: int = _DEFAULT_HYBRID.rrf_k
+    citation_beta: float = _DEFAULT_HYBRID.citation_beta
+    version_gamma: float = _DEFAULT_HYBRID.version_gamma
+    lex_weight: float = _DEFAULT_HYBRID.lexical_weight
+    sem_weight: float = _DEFAULT_HYBRID.semantic_weight
+    candidate_pool: int = _DEFAULT_HYBRID.candidate_pool
+    min_similarity: float = _DEFAULT_HYBRID.min_similarity
+    use_query_embed: bool = _DEFAULT_HYBRID.use_query_embed
+
+    def to_lexical_config(self) -> LexicalConfig:
+        """Convert lexical fields into a production ``LexicalConfig``."""
+        return LexicalConfig(
+            bm25_weights=self.bm25_weights,
+            coverage_exp=self.coverage_exp,
+            citation_weight=self.lex_citation_weight,
+            version_weight=self.lex_version_weight,
+        )
+
+    def to_hybrid_config(self) -> HybridConfig:
+        """Convert all fields into a production ``HybridConfig``."""
+        return HybridConfig(
+            lexical=self.to_lexical_config(),
+            rrf_k=self.rrf_k,
+            lexical_weight=self.lex_weight,
+            semantic_weight=self.sem_weight,
+            citation_beta=self.citation_beta,
+            version_gamma=self.version_gamma,
+            candidate_pool=self.candidate_pool,
+            min_similarity=self.min_similarity,
+            use_query_embed=self.use_query_embed,
+        )
 
 
 @dataclass(frozen=True)
@@ -242,20 +265,8 @@ DEFAULT_SUITE: tuple[BenchmarkCase, ...] = (
 )
 
 
-def _normalise_vec(vec: list[float]) -> list[float]:
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm <= 0.0:
-        return vec
-    return [x / norm for x in vec]
-
-
-def _unpack_float16_blob(blob: bytes) -> list[float]:
-    dim = len(blob) // 2
-    return list(struct.unpack(f"<{dim}e", blob))
-
-
 class LoadedCorpus:
-    """Preloaded read-only view of ``search_index.db`` for fast benchmarking."""
+    """Preloaded read-only view of ``search_index.db`` backed by production engines."""
 
     def __init__(
         self,
@@ -266,105 +277,45 @@ class LoadedCorpus:
     ) -> None:
         self.db_path = Path(db_path)
         self.index = SqliteSearchIndex(self.db_path)
+        self.engine = HybridSearchEngine(lexical=self.index, embed_fn=embed_fn)
         self.meta: dict[str, str] = self.index.meta()
         self._embed_fn = embed_fn
-        self._model: Any = None
 
         conn = self.index._connect()
         rows = conn.execute(
-            "SELECT rowid, cvmfs_id, biotools_id, name, description, "
-            "citation_count, version_count FROM tools ORDER BY rowid"
+            f"SELECT {_SELECT_COLUMNS} FROM tools t ORDER BY t.rowid"
         ).fetchall()
         self.tools_by_rowid: dict[int, ToolRecord] = {}
+        self.hits_by_rowid: dict[int, SearchHit] = {}
         self.rowid_by_cvmfs: dict[str, int] = {}
         for r in rows:
+            hit = _row_to_hit(r)
             rec = ToolRecord(
-                rowid=int(r["rowid"]),
-                cvmfs_id=str(r["cvmfs_id"]),
-                biotools_id=str(r["biotools_id"]),
-                name=str(r["name"]),
-                description=str(r["description"]),
-                citation_count=max(0, int(r["citation_count"] or 0)),
-                version_count=max(0, int(r["version_count"] or 0)),
+                rowid=hit.rowid,
+                cvmfs_id=hit.cvmfs_id,
+                biotools_id=hit.biotools_id,
+                name=hit.name,
+                description=hit.description,
+                citation_count=max(0, hit.citation_count),
+                version_count=max(0, hit.version_count),
             )
+            self.hits_by_rowid[hit.rowid] = hit
             self.tools_by_rowid[rec.rowid] = rec
             self.rowid_by_cvmfs[rec.cvmfs_id.lower()] = rec.rowid
 
-        self.vec_rowids: list[int] = []
-        self._matrix: Any = None
-        self._vectors_py: list[list[float]] = []
-
+        self._has_vectors = False
         if load_vectors and (embed_fn is not None or embeddings_available()):
-            vec_rows = conn.execute(
-                "SELECT rowid, embedding FROM tools "
-                "WHERE embedding IS NOT NULL ORDER BY rowid"
-            ).fetchall()
-            if vec_rows:
-                self.vec_rowids = [int(r["rowid"]) for r in vec_rows]
-                if importlib.util.find_spec("numpy") is not None:
-                    import numpy as np  # noqa: PLC0415
-
-                    blobs = [bytes(r["embedding"]) for r in vec_rows]
-                    dim = len(blobs[0]) // 2
-                    mat = np.frombuffer(b"".join(blobs), dtype=np.float16).reshape(
-                        len(blobs), dim
-                    )
-                    self._matrix = mat.astype(np.float32)
-                else:
-                    self._vectors_py = [
-                        _unpack_float16_blob(bytes(r["embedding"])) for r in vec_rows
-                    ]
+            self._has_vectors = self.engine._load_vectors()
 
     @property
     def has_semantic(self) -> bool:
         """True if vector embeddings and a query embedder are available."""
-        return bool(self.vec_rowids) and (
+        return self._has_vectors and (
             self._embed_fn is not None or embeddings_available()
         )
 
     def close(self) -> None:
-        self.index.close()
-
-    def embed_query(
-        self, raw_query: str, *, use_query_embed: bool = False
-    ) -> list[float]:
-        """Embed ``raw_query`` with optional BGE ``query_embed`` instruction prefix."""
-        if self._embed_fn is not None:
-            return _normalise_vec([float(x) for x in self._embed_fn(raw_query)])
-
-        if self._model is None:
-            from fastembed import TextEmbedding  # noqa: PLC0415
-
-            cache_dir, local_files_only = resolve_model_cache()
-            self._model = TextEmbedding(
-                EMBEDDING_MODEL,
-                cache_dir=str(cache_dir),
-                local_files_only=local_files_only,
-                threads=2,
-            )
-
-        if use_query_embed and hasattr(self._model, "query_embed"):
-            vec = next(iter(self._model.query_embed([raw_query])))
-        else:
-            vec = next(iter(self._model.embed([raw_query])))
-        return _normalise_vec([float(x) for x in vec])
-
-    def cosine_scores(self, query_vec: list[float]) -> list[tuple[int, float]]:
-        """Return ``(rowid, cosine_similarity)`` across all embedded tools."""
-        if self._matrix is not None:
-            import numpy as np  # noqa: PLC0415
-
-            q = np.asarray(query_vec, dtype=np.float32)
-            sims = self._matrix @ q
-            return [
-                (self.vec_rowids[i], float(sims[i]))
-                for i in range(len(self.vec_rowids))
-            ]
-
-        return [
-            (rowid, sum(a * b for a, b in zip(vec, query_vec, strict=True)))
-            for rowid, vec in zip(self.vec_rowids, self._vectors_py, strict=True)
-        ]
+        self.engine.close()
 
 
 def load_spec(path: Path) -> list[BenchmarkCase]:
@@ -407,6 +358,20 @@ def load_spec(path: Path) -> list[BenchmarkCase]:
     return cases
 
 
+def _hits_to_ranked(hits: list[SearchHit]) -> list[RankedItem]:
+    """Convert production ``SearchHit`` results into 1-based ``RankedItem`` rows."""
+    return [
+        RankedItem(
+            rowid=hit.rowid,
+            cvmfs_id=hit.cvmfs_id,
+            rank=rank,
+            score=hit.score,
+            citation_count=hit.citation_count,
+        )
+        for rank, hit in enumerate(hits, start=1)
+    ]
+
+
 def rank_lexical(
     corpus: LoadedCorpus,
     query: str,
@@ -414,97 +379,32 @@ def rank_lexical(
     *,
     apply_popularity: bool = True,
 ) -> tuple[list[str], list[RankedItem]]:
-    """Return ``(clauses, full_ranked_items)`` for Lexical FTS5 BM25 (+ optional popularity)."""
+    """Return ``(clauses, full_ranked_items)`` via production ``SqliteSearchIndex``."""
     clauses = build_fts_clauses(normalise_query(query))
     if not clauses:
         return [], []
-
-    conn = corpus.index._connect()
-    clause_counts: dict[int, int] = {}
-    for clause in clauses:
-        for (rowid,) in conn.execute(
-            "SELECT rowid FROM tools_fts WHERE tools_fts MATCH ?", (clause,)
-        ):
-            rid = int(rowid)
-            clause_counts[rid] = clause_counts.get(rid, 0) + 1
-
-    if not clause_counts:
-        return clauses, []
-
-    weights = params.bm25_weights
-    if len(weights) != 5 or not all(math.isfinite(w) for w in weights):
-        raise ValueError(f"Invalid BM25 weights: {weights!r}")
-    w_sql = ", ".join(f"{float(w)}" for w in weights)
-    combined = " OR ".join(clauses)
-    rows = conn.execute(
-        f"""
-        SELECT t.rowid, -bm25(tools_fts, {w_sql}) AS raw_bm25
-        FROM tools_fts
-        JOIN tools t ON t.rowid = tools_fts.rowid
-        WHERE tools_fts MATCH ?
-        """,
-        (combined,),
-    ).fetchall()
-    if not rows:
-        return clauses, []
-
-    raw_scores = [max(0.0, float(r["raw_bm25"] or 0.0)) for r in rows]
-    max_bm25 = max(raw_scores) if raw_scores else 0.0
-    total_clauses = len(clauses)
-
-    scored: list[tuple[ToolRecord, float]] = []
-    for row, raw_bm25 in zip(rows, raw_scores, strict=True):
-        rid = int(row["rowid"])
-        tool = corpus.tools_by_rowid[rid]
-        matched = clause_counts.get(rid, 1)
-        coverage = (matched / total_clauses) ** params.coverage_exp
-        bm25_norm = raw_bm25 / max_bm25 if max_bm25 > 0.0 else 0.0
-        if apply_popularity:
-            score = coverage * (
-                bm25_norm
-                + params.lex_citation_weight * math.log10(1 + tool.citation_count)
-                + params.lex_version_weight * math.log10(1 + tool.version_count)
-            )
-        else:
-            score = coverage * bm25_norm
-        scored.append((tool, score))
-
-    scored.sort(key=lambda pair: (-round(pair[1], 6), pair[0].cvmfs_id))
-    ranked = [
-        RankedItem(
-            rowid=tool.rowid,
-            cvmfs_id=tool.cvmfs_id,
-            rank=rank,
-            score=score,
-            citation_count=tool.citation_count,
-        )
-        for rank, (tool, score) in enumerate(scored, start=1)
-    ]
-    return clauses, ranked
+    hits = corpus.index.search(
+        query,
+        limit=None,
+        apply_popularity=apply_popularity,
+        config=params.to_lexical_config(),
+    )
+    return clauses, _hits_to_ranked(hits)
 
 
 def rank_semantic(
     corpus: LoadedCorpus, query: str, params: RankParams
 ) -> list[RankedItem]:
-    """Return full-corpus ``RankedItem`` list sorted by cosine similarity."""
-    raw_query = query.strip()
-    if not raw_query or not corpus.has_semantic:
+    """Return full-corpus ``RankedItem`` list via production ``HybridSearchEngine``."""
+    if not query.strip() or not corpus.has_semantic:
         return []
-
-    query_vec = corpus.embed_query(raw_query, use_query_embed=params.use_query_embed)
-    sims = corpus.cosine_scores(query_vec)
-    scored = [(corpus.tools_by_rowid[rid], sim) for rid, sim in sims]
-    scored.sort(key=lambda pair: (-round(pair[1], 6), pair[0].cvmfs_id))
-    return [
-        RankedItem(
-            rowid=tool.rowid,
-            cvmfs_id=tool.cvmfs_id,
-            rank=rank,
-            score=sim,
-            citation_count=tool.citation_count,
-        )
-        for rank, (tool, sim) in enumerate(scored, start=1)
-    ]
+    hits = corpus.engine.rank_semantic(
+        query,
+        limit=None,
+        min_similarity=-math.inf,
+        use_query_embed=params.use_query_embed,
+    )
+    return _hits_to_ranked(hits)
 
 
 def rank_hybrid(
@@ -513,47 +413,24 @@ def rank_hybrid(
     semantic_ranked: list[RankedItem],
     params: RankParams,
 ) -> list[RankedItem]:
-    """Fuse top-``candidate_pool`` lexical & semantic ranks via RRF + adoption boost."""
+    """Fuse lexical & semantic ranks via production ``fuse_rrf()``."""
     if not semantic_ranked and not lexical_ranked:
         return []
-
-    bm25_ranks = {
-        item.rowid: item.rank for item in lexical_ranked[: params.candidate_pool]
-    }
-    eligible_semantic = [
-        item for item in semantic_ranked if item.score >= params.min_similarity
-    ][: params.candidate_pool]
-    vec_ranks = {
-        item.rowid: rank for rank, item in enumerate(eligible_semantic, start=1)
-    }
-    union_ids = bm25_ranks.keys() | vec_ranks.keys()
-
-    scored: list[tuple[ToolRecord, float]] = []
-    for rid in union_ids:
-        tool = corpus.tools_by_rowid[rid]
-        base_rrf = 0.0
-        if rid in bm25_ranks:
-            base_rrf += params.lex_weight / (params.rrf_k + bm25_ranks[rid])
-        if rid in vec_ranks:
-            base_rrf += params.sem_weight / (params.rrf_k + vec_ranks[rid])
-        score = base_rrf * (
-            1.0
-            + params.citation_beta * math.log10(1 + tool.citation_count)
-            + params.version_gamma * math.log10(1 + tool.version_count)
-        )
-        scored.append((tool, score))
-
-    scored.sort(key=lambda pair: (-round(pair[1], 6), pair[0].cvmfs_id))
-    return [
-        RankedItem(
-            rowid=tool.rowid,
-            cvmfs_id=tool.cvmfs_id,
-            rank=rank,
-            score=score,
-            citation_count=tool.citation_count,
-        )
-        for rank, (tool, score) in enumerate(scored, start=1)
+    lex_hits = [
+        replace(corpus.hits_by_rowid[item.rowid], score=item.score)
+        for item in lexical_ranked
     ]
+    sem_hits = [
+        replace(corpus.hits_by_rowid[item.rowid], score=item.score)
+        for item in semantic_ranked
+    ]
+    fused = fuse_rrf(
+        lex_hits,
+        sem_hits,
+        config=params.to_hybrid_config(),
+        limit=None,
+    )
+    return _hits_to_ranked(fused)
 
 
 def classify_target_miss(
@@ -1164,23 +1041,45 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--use-query-embed",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=_DEFAULT_HYBRID.use_query_embed,
         help="Use BGE query_embed() instruction prefix (default: enabled)",
     )
-    parser.add_argument("--bm25-weights", type=str, default="10.0,3.0,4.5,3.5,2.0")
-    parser.add_argument("--coverage-exp", type=float, default=1.6)
     parser.add_argument(
-        "--lex-citation-weight", type=float, default=LEX_CITATION_WEIGHT
+        "--bm25-weights",
+        type=str,
+        default=",".join(str(w) for w in _DEFAULT_LEXICAL.bm25_weights),
     )
-    parser.add_argument("--lex-version-weight", type=float, default=LEX_VERSION_WEIGHT)
-    parser.add_argument("--rrf-k", type=int, default=RRF_K)
-    parser.add_argument("--citation-beta", type=float, default=CITATION_BETA)
-    parser.add_argument("--version-gamma", type=float, default=VERSION_GAMMA)
-    parser.add_argument("--lex-weight", type=float, default=LEXICAL_WEIGHT)
-    parser.add_argument("--sem-weight", type=float, default=SEMANTIC_WEIGHT)
-    parser.add_argument("--candidate-pool", type=int, default=CANDIDATE_POOL)
     parser.add_argument(
-        "--min-similarity", type=float, default=SEMANTIC_MIN_SIMILARITY
+        "--coverage-exp", type=float, default=_DEFAULT_LEXICAL.coverage_exp
+    )
+    parser.add_argument(
+        "--lex-citation-weight",
+        type=float,
+        default=_DEFAULT_LEXICAL.citation_weight,
+    )
+    parser.add_argument(
+        "--lex-version-weight",
+        type=float,
+        default=_DEFAULT_LEXICAL.version_weight,
+    )
+    parser.add_argument("--rrf-k", type=int, default=_DEFAULT_HYBRID.rrf_k)
+    parser.add_argument(
+        "--citation-beta", type=float, default=_DEFAULT_HYBRID.citation_beta
+    )
+    parser.add_argument(
+        "--version-gamma", type=float, default=_DEFAULT_HYBRID.version_gamma
+    )
+    parser.add_argument(
+        "--lex-weight", type=float, default=_DEFAULT_HYBRID.lexical_weight
+    )
+    parser.add_argument(
+        "--sem-weight", type=float, default=_DEFAULT_HYBRID.semantic_weight
+    )
+    parser.add_argument(
+        "--candidate-pool", type=int, default=_DEFAULT_HYBRID.candidate_pool
+    )
+    parser.add_argument(
+        "--min-similarity", type=float, default=_DEFAULT_HYBRID.min_similarity
     )
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
