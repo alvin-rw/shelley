@@ -32,17 +32,10 @@ _SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "singlecell": ("single cell", "singlecell"),
     "bacterial": ("bacterial", "bacteria"),
     "bacteria": ("bacterial", "bacteria"),
-    "call": ("call", "caller"),
-    "calls": ("call", "caller"),
-    "calling": ("call", "caller"),
-    "caller": ("call", "caller"),
     "phylogenetics": ("phylogenetics", "phylogeny"),
     "phylogenetic": ("phylogenetics", "phylogeny"),
     "phylogeny": ("phylogenetics", "phylogeny"),
     "phylogenies": ("phylogenetics", "phylogeny"),
-    "annotate": ("annotate", "cell type"),
-    "annotating": ("annotate", "cell type"),
-    "annotation": ("annotate", "cell type"),
 }
 
 _SELECT_COLUMNS = """
