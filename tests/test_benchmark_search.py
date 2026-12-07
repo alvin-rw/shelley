@@ -458,3 +458,21 @@ def test_run_sweep_returns_sorted_configs(vec_db: Path) -> None:
         assert rows[0].summary.mean_recall_at_k >= rows[-1].summary.mean_recall_at_k
     finally:
         corpus.close()
+
+
+def test_rank_hybrid_filters_semantic_below_min_similarity(vec_db: Path) -> None:
+    corpus = sh_benchmark.LoadedCorpus(
+        vec_db, load_vectors=True, embed_fn=lambda _: [0.0, 0.0, 0.0, 1.0]
+    )
+    try:
+        params = sh_benchmark.RankParams()
+        _, lex_ranked = sh_benchmark.rank_lexical(
+            corpus, "zzznonexistentgibberish", params, apply_popularity=False
+        )
+        sem_ranked = sh_benchmark.rank_semantic(
+            corpus, "zzznonexistentgibberish", params
+        )
+        got = sh_benchmark.rank_hybrid(corpus, lex_ranked, sem_ranked, params)
+        assert got == []
+    finally:
+        corpus.close()

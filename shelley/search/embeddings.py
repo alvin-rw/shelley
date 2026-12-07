@@ -30,9 +30,12 @@ EMBEDDING_DIM = 384
 SYSTEM_MODEL_CACHE_DIR = Path("/opt/uv/shelley-models")
 
 RRF_K = 25
+LEXICAL_WEIGHT = 1.0
+SEMANTIC_WEIGHT = 1.0
 CITATION_BETA = 0.30
 VERSION_GAMMA = 0.35
 CANDIDATE_POOL = 250
+SEMANTIC_MIN_SIMILARITY = 0.45
 
 
 def embeddings_available() -> bool:
@@ -121,7 +124,7 @@ def _unpack_float16_blob(blob: bytes) -> list[float]:
 
 
 class HybridSearchEngine:
-    """Hybrid RRF (BM25 + cosine similarity + citation tie-breaker) with lexical fallback."""
+    """Hybrid RRF (BM25 + cosine similarity + citation/version adoption boost) with lexical fallback."""
 
     def __init__(
         self,
@@ -129,14 +132,21 @@ class HybridSearchEngine:
         *,
         db_path: Path | None = None,
         embed_fn: Callable[[str], list[float]] | None = None,
+        lexical_weight: float = LEXICAL_WEIGHT,
+        semantic_weight: float = SEMANTIC_WEIGHT,
+        min_similarity: float = SEMANTIC_MIN_SIMILARITY,
     ) -> None:
         self.lexical = (
             lexical if lexical is not None else SqliteSearchIndex(db_path=db_path)
         )
         self._embed_fn = embed_fn
+        self.lexical_weight = lexical_weight
+        self.semantic_weight = semantic_weight
+        self.min_similarity = min_similarity
         self._model: Any = None
         self._vectors_loaded = False
         self._rowids: list[int] = []
+        self._cvmfs_ids: list[str] = []
         self._matrix: Any = None
         self._vectors_py: list[list[float]] = []
         self.last_mode: str = "lexical"
@@ -167,13 +177,14 @@ class HybridSearchEngine:
         self._vectors_loaded = True
         conn = self.lexical._connect()
         rows = conn.execute(
-            "SELECT rowid, embedding FROM tools "
+            "SELECT rowid, cvmfs_id, embedding FROM tools "
             "WHERE embedding IS NOT NULL ORDER BY rowid"
         ).fetchall()
         if not rows:
             return False
 
         self._rowids = [int(r["rowid"]) for r in rows]
+        self._cvmfs_ids = [str(r["cvmfs_id"]) for r in rows]
         if importlib.util.find_spec("numpy") is not None:
             import numpy as np
 
@@ -204,7 +215,10 @@ class HybridSearchEngine:
                 threads=2,
             )
 
-        vec = next(iter(self._model.embed([raw_query])))
+        if hasattr(self._model, "query_embed"):
+            vec = next(iter(self._model.query_embed([raw_query])))
+        else:
+            vec = next(iter(self._model.embed([raw_query])))
         return _normalise_vector([float(x) for x in vec])
 
     def _semantic_candidates(self, query_vec: list[float]) -> list[tuple[int, float]]:
@@ -213,16 +227,22 @@ class HybridSearchEngine:
 
             q = np.asarray(query_vec, dtype=np.float32)
             sims = self._matrix @ q
-            k = min(CANDIDATE_POOL, len(self._rowids))
-            top_idx = np.argsort(-sims, kind="stable")[:k]
-            return [(self._rowids[int(i)], float(sims[int(i)])) for i in top_idx]
+            scored = [
+                (self._rowids[i], self._cvmfs_ids[i], float(sims[i]))
+                for i in range(len(self._rowids))
+                if float(sims[i]) >= self.min_similarity
+            ]
+        else:
+            scored = []
+            for rowid, cvmfs_id, vec in zip(
+                self._rowids, self._cvmfs_ids, self._vectors_py, strict=True
+            ):
+                sim = sum(a * b for a, b in zip(vec, query_vec, strict=True))
+                if sim >= self.min_similarity:
+                    scored.append((rowid, cvmfs_id, sim))
 
-        scored: list[tuple[int, float]] = []
-        for rowid, vec in zip(self._rowids, self._vectors_py, strict=True):
-            sim = sum(a * b for a, b in zip(vec, query_vec, strict=True))
-            scored.append((rowid, sim))
-        scored.sort(key=lambda item: (-item[1], item[0]))
-        return scored[:CANDIDATE_POOL]
+        scored.sort(key=lambda item: (-round(item[2], 6), item[1]))
+        return [(rowid, sim) for rowid, _, sim in scored[:CANDIDATE_POOL]]
 
     def _fetch_hits_by_rowid(self, rowids: list[int]) -> dict[int, SearchHit]:
         if not rowids:
@@ -280,8 +300,10 @@ class HybridSearchEngine:
         for rowid, hit in hits_by_rowid.items():
             r_bm25 = bm25_ranks.get(rowid)
             r_vec = vec_ranks.get(rowid)
-            base_rrf = (1.0 / (RRF_K + r_bm25) if r_bm25 is not None else 0.0) + (
-                1.0 / (RRF_K + r_vec) if r_vec is not None else 0.0
+            base_rrf = (
+                self.lexical_weight / (RRF_K + r_bm25) if r_bm25 is not None else 0.0
+            ) + (
+                self.semantic_weight / (RRF_K + r_vec) if r_vec is not None else 0.0
             )
             citations = max(0, hit.citation_count)
             versions = max(0, hit.version_count)

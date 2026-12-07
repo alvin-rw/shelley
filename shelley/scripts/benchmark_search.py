@@ -34,7 +34,10 @@ from shelley.search.embeddings import (
     CANDIDATE_POOL,
     CITATION_BETA,
     EMBEDDING_MODEL,
+    LEXICAL_WEIGHT,
     RRF_K,
+    SEMANTIC_MIN_SIMILARITY,
+    SEMANTIC_WEIGHT,
     VERSION_GAMMA,
     embeddings_available,
     resolve_model_cache,
@@ -93,10 +96,11 @@ class RankParams:
     rrf_k: int = RRF_K
     citation_beta: float = CITATION_BETA
     version_gamma: float = VERSION_GAMMA
-    lex_weight: float = 1.0
-    sem_weight: float = 1.0
+    lex_weight: float = LEXICAL_WEIGHT
+    sem_weight: float = SEMANTIC_WEIGHT
     candidate_pool: int = CANDIDATE_POOL
-    use_query_embed: bool = False
+    min_similarity: float = SEMANTIC_MIN_SIMILARITY
+    use_query_embed: bool = True
 
 
 @dataclass(frozen=True)
@@ -509,15 +513,18 @@ def rank_hybrid(
     semantic_ranked: list[RankedItem],
     params: RankParams,
 ) -> list[RankedItem]:
-    """Fuse top-``candidate_pool`` lexical & semantic ranks via RRF + citation boost."""
-    if not semantic_ranked:
+    """Fuse top-``candidate_pool`` lexical & semantic ranks via RRF + adoption boost."""
+    if not semantic_ranked and not lexical_ranked:
         return []
 
     bm25_ranks = {
         item.rowid: item.rank for item in lexical_ranked[: params.candidate_pool]
     }
+    eligible_semantic = [
+        item for item in semantic_ranked if item.score >= params.min_similarity
+    ][: params.candidate_pool]
     vec_ranks = {
-        item.rowid: item.rank for item in semantic_ranked[: params.candidate_pool]
+        item.rowid: rank for rank, item in enumerate(eligible_semantic, start=1)
     }
     union_ids = bm25_ranks.keys() | vec_ranks.keys()
 
@@ -725,7 +732,11 @@ def evaluate_query(
         hyb_rank = hyb_item.rank if hyb_item is not None else None
 
         lex_in_pool = lex_rank is not None and lex_rank <= params.candidate_pool
-        sem_in_pool = sem_rank is not None and sem_rank <= params.candidate_pool
+        sem_in_pool = (
+            sem_item is not None
+            and sem_item.score >= params.min_similarity
+            and sem_item.rank <= params.candidate_pool
+        )
 
         reason = classify_target_miss(
             in_index=True,
@@ -871,6 +882,7 @@ def run_sweep(
                         lex_weight=lex_w,
                         sem_weight=sem_w,
                         candidate_pool=pool,
+                        min_similarity=base_params.min_similarity,
                         use_query_embed=base_params.use_query_embed,
                     )
                     recall_sum = 0.0
@@ -1149,7 +1161,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--no-lexical", "--semantic-only", action="store_true", dest="no_lexical"
     )
-    parser.add_argument("--use-query-embed", action="store_true")
+    parser.add_argument(
+        "--use-query-embed",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use BGE query_embed() instruction prefix (default: enabled)",
+    )
     parser.add_argument("--bm25-weights", type=str, default="10.0,3.0,4.5,3.5,2.0")
     parser.add_argument("--coverage-exp", type=float, default=1.6)
     parser.add_argument(
@@ -1159,9 +1176,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--rrf-k", type=int, default=RRF_K)
     parser.add_argument("--citation-beta", type=float, default=CITATION_BETA)
     parser.add_argument("--version-gamma", type=float, default=VERSION_GAMMA)
-    parser.add_argument("--lex-weight", type=float, default=1.0)
-    parser.add_argument("--sem-weight", type=float, default=1.0)
+    parser.add_argument("--lex-weight", type=float, default=LEXICAL_WEIGHT)
+    parser.add_argument("--sem-weight", type=float, default=SEMANTIC_WEIGHT)
     parser.add_argument("--candidate-pool", type=int, default=CANDIDATE_POOL)
+    parser.add_argument(
+        "--min-similarity", type=float, default=SEMANTIC_MIN_SIMILARITY
+    )
     parser.add_argument("--sweep", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--out", type=Path, default=None)
@@ -1204,6 +1224,7 @@ def main(argv: list[str] | None = None) -> None:
         lex_weight=args.lex_weight,
         sem_weight=args.sem_weight,
         candidate_pool=args.candidate_pool,
+        min_similarity=args.min_similarity,
         use_query_embed=args.use_query_embed,
     )
 

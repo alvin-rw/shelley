@@ -1217,3 +1217,146 @@ def test_not_group_cvmfs_entries_counts_non_release_only_tool() -> None:
     got = grouped["oddtool"].version_count
     expect = 0
     assert got == expect
+
+
+def test_hybrid_search_returns_empty_below_similarity_threshold(tmp_path: Path) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [0.0, 0.0, 1.0, 0.0],
+    )
+    try:
+        got = engine.search("zzznonexistentgibberish", limit=5)
+        assert engine.last_mode == "hybrid"
+        assert got == []
+    finally:
+        engine.close()
+
+
+def test_not_hybrid_search_drops_semantic_hit_at_or_above_threshold(
+    tmp_path: Path,
+) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [0.5, 0.0, 0.8660254, 0.0],
+    )
+    try:
+        got = [h.cvmfs_id for h in engine.search("zzznonexistentgibberish", limit=5)]
+        assert engine.last_mode == "hybrid"
+        expect = ["gamma"]
+        assert got == expect
+    finally:
+        engine.close()
+
+
+def test_hybrid_search_respects_lexical_and_semantic_weights(tmp_path: Path) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+        lexical_weight=2.0,
+        semantic_weight=0.5,
+    )
+    try:
+        hits = engine.search("alignment", limit=5)
+        expect_alpha = (2.0 / (25 + 1) + 0.5 / (25 + 2)) * (
+            1.0 + 0.30 * math.log10(1 + 1000) + 0.35 * math.log10(1 + 1)
+        )
+        assert hits[0].cvmfs_id == "alpha"
+        assert hits[0].score == pytest.approx(expect_alpha, rel=1e-6)
+    finally:
+        engine.close()
+
+
+def test_hybrid_semantic_tiebreak_uses_rounded_sim_and_cvmfs_id(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "tiebreak.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(sh_build_index._SCHEMA_SQL)
+    vec = struct.pack("<4e", 1.0, 0.0, 0.0, 0.0)
+    # Insert z-tool at rowid 1 and a-tool at rowid 2 (reverse alphabetical)
+    for cid in ("z-tool", "a-tool"):
+        conn.execute(
+            """
+            INSERT INTO tools (
+                cvmfs_id, biotools_id, name, name_lower, description,
+                homepage, license, edam_operations, edam_topics,
+                edam_inputs, edam_outputs, version_count, citation_count,
+                latest_mtime, embedding
+            ) VALUES (?, ?, ?, ?, ?, '', '', '', '', '', '', 1, 0, 0.0, ?)
+            """,
+            (cid, cid, cid, cid, "tool", vec),
+        )
+    conn.execute("INSERT INTO tools_fts(tools_fts) VALUES('rebuild')")
+    conn.commit()
+    conn.close()
+
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=db_path,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        hits = engine.search("unmatchedquery", limit=5)
+        got = [h.cvmfs_id for h in hits]
+        expect = ["a-tool", "z-tool"]
+        assert got == expect
+    finally:
+        engine.close()
+
+
+def test_hybrid_embed_query_uses_query_embed_when_available(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    class FakeTextEmbedding:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def query_embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(f"query_embed:{texts[0]}")
+            return [[1.0, 0.0, 0.0, 0.0]]
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(f"embed:{texts[0]}")
+            return [[0.0, 1.0, 0.0, 0.0]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        types.SimpleNamespace(TextEmbedding=FakeTextEmbedding),
+    )
+    monkeypatch.setenv("SHELLEY_MODEL_CACHE_DIR", str(tmp_path))
+
+    engine = sh_embeddings.HybridSearchEngine(db_path=tmp_path / "unused.db")
+    got_vec = engine._embed_query("align rnaseq reads")
+    assert got_vec == [1.0, 0.0, 0.0, 0.0]
+    assert calls == ["query_embed:align rnaseq reads"]
+
+
+def test_not_hybrid_embed_query_fails_when_query_embed_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    class LegacyTextEmbedding:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(f"embed:{texts[0]}")
+            return [[1.0, 0.0, 0.0, 0.0]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        types.SimpleNamespace(TextEmbedding=LegacyTextEmbedding),
+    )
+    monkeypatch.setenv("SHELLEY_MODEL_CACHE_DIR", str(tmp_path))
+
+    engine = sh_embeddings.HybridSearchEngine(db_path=tmp_path / "unused.db")
+    got_vec = engine._embed_query("align rnaseq reads")
+    assert got_vec == [1.0, 0.0, 0.0, 0.0]
+    assert calls == ["embed:align rnaseq reads"]
