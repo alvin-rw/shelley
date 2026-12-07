@@ -12,6 +12,8 @@ from rich.console import Console
 
 from shelley.scripts import benchmark_search as sh_benchmark
 from shelley.scripts import build_search_index as sh_build_index
+from shelley.search import embeddings as sh_embeddings
+from shelley.search import sqlite_source as sh_sqlite
 
 
 @pytest.fixture
@@ -476,3 +478,103 @@ def test_rank_hybrid_filters_semantic_below_min_similarity(vec_db: Path) -> None
         assert got == []
     finally:
         corpus.close()
+
+
+def test_rank_params_defaults_match_production_configs() -> None:
+    params = sh_benchmark.RankParams()
+    assert params.to_hybrid_config() == sh_embeddings.HybridConfig()
+    assert params.to_lexical_config() == sh_sqlite.LexicalConfig()
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"bm25_weights": (1.0, 2.0)}, "bm25_weights"),
+        ({"rrf_k": 0}, "rrf_k"),
+        ({"candidate_pool": 0}, "candidate_pool"),
+    ],
+)
+def test_not_rank_params_accepts_invalid_production_overrides(
+    kwargs: dict[str, Any], match: str
+) -> None:
+    params = sh_benchmark.RankParams(**kwargs)
+    with pytest.raises(ValueError, match=match):
+        params.to_hybrid_config()
+
+
+@pytest.mark.parametrize(
+    ("query", "params"),
+    [
+        ("rnaseq", sh_benchmark.RankParams()),
+        ("alignment", sh_benchmark.RankParams()),
+        (
+            "rnaseq",
+            sh_benchmark.RankParams(
+                rrf_k=10,
+                lex_weight=1.5,
+                sem_weight=0.5,
+                citation_beta=0.1,
+                version_gamma=0.2,
+                min_similarity=0.5,
+            ),
+        ),
+        (
+            "zzznonexistentgibberish",
+            sh_benchmark.RankParams(min_similarity=1.1),
+        ),
+    ],
+)
+def test_benchmark_hybrid_matches_production_engine(
+    vec_db: Path, query: str, params: sh_benchmark.RankParams
+) -> None:
+    def embed(_: str) -> list[float]:
+        return [1.0, 0.0, 0.0, 0.0]
+
+    corpus = sh_benchmark.LoadedCorpus(vec_db, load_vectors=True, embed_fn=embed)
+    engine = sh_embeddings.HybridSearchEngine(db_path=vec_db, embed_fn=embed)
+    try:
+        case = sh_benchmark.BenchmarkCase(query=query, targets=("star", "salmon"))
+        res = sh_benchmark.evaluate_query(corpus, case, params, top_k=5)
+        prod = engine.search(query, limit=5, config=params.to_hybrid_config())
+    finally:
+        corpus.close()
+        engine.close()
+
+    got = [(item.cvmfs_id, round(item.score, 6)) for item in res.top_hybrid]
+    expect = [(hit.cvmfs_id, round(hit.score, 6)) for hit in prod]
+    assert got == expect
+
+
+@pytest.mark.parametrize(
+    ("query", "params"),
+    [
+        ("rnaseq", sh_benchmark.RankParams()),
+        (
+            "rnaseq",
+            sh_benchmark.RankParams(
+                bm25_weights=(1.0, 1.0, 1.0, 1.0, 1.0),
+                coverage_exp=0.5,
+                lex_citation_weight=0.2,
+                lex_version_weight=0.1,
+            ),
+        ),
+    ],
+)
+def test_benchmark_lexical_matches_production_index(
+    vec_db: Path, query: str, params: sh_benchmark.RankParams
+) -> None:
+    corpus = sh_benchmark.LoadedCorpus(vec_db, load_vectors=False)
+    index = sh_sqlite.SqliteSearchIndex(vec_db)
+    try:
+        case = sh_benchmark.BenchmarkCase(query=query, targets=("star", "salmon"))
+        res = sh_benchmark.evaluate_query(
+            corpus, case, params, top_k=5, include_semantic=False
+        )
+        prod = index.search(query, limit=5, config=params.to_lexical_config())
+    finally:
+        corpus.close()
+        index.close()
+
+    got = [(item.cvmfs_id, round(item.score, 6)) for item in res.top_lexical]
+    expect = [(hit.cvmfs_id, round(hit.score, 6)) for hit in prod]
+    assert got == expect

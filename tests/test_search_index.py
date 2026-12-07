@@ -1489,6 +1489,24 @@ def test_not_fuse_rrf_returns_hits_below_min_similarity(tmp_path: Path) -> None:
     assert got == []
 
 
+def test_fuse_rrf_handles_empty_pools_and_limit(tmp_path: Path) -> None:
+    assert sh_embeddings.fuse_rrf([], [], limit=5) == []
+
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        lex_hits = engine.lexical.search("alignment", limit=None, apply_popularity=False)
+        sem_hits = engine.rank_semantic("alignment", limit=None)
+        got = sh_embeddings.fuse_rrf(lex_hits, sem_hits, limit=1)
+    finally:
+        engine.close()
+
+    assert [h.cvmfs_id for h in got] == ["alpha"]
+
+
 def test_hybrid_embed_query_respects_use_query_embed_false(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
