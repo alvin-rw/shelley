@@ -1400,3 +1400,123 @@ def test_not_lexical_config_accepts_invalid_bm25_weights(
 ) -> None:
     with pytest.raises(ValueError, match="bm25_weights"):
         sh_sqlite.LexicalConfig(bm25_weights=bad_weights)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"rrf_k": 0}, "rrf_k"),
+        ({"rrf_k": -5}, "rrf_k"),
+        ({"candidate_pool": 0}, "candidate_pool"),
+    ],
+)
+def test_not_hybrid_config_accepts_non_positive_limits(
+    kwargs: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        sh_embeddings.HybridConfig(**kwargs)
+
+
+def test_rank_semantic_supports_full_corpus_and_similarity_threshold(
+    tmp_path: Path,
+) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [0.0, 0.0, 1.0, 0.0],
+    )
+    try:
+        filtered = engine.rank_semantic("alignment")
+        full = engine.rank_semantic(
+            "alignment", limit=None, min_similarity=-math.inf
+        )
+    finally:
+        engine.close()
+
+    assert filtered == []
+    assert [h.cvmfs_id for h in full] == ["alpha", "beta", "gamma"]
+    assert all(h.score == pytest.approx(0.0, abs=1e-6) for h in full)
+
+
+def test_fuse_rrf_matches_hybrid_engine_search_and_respects_config(
+    tmp_path: Path,
+) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    cfg = sh_embeddings.HybridConfig(
+        rrf_k=10,
+        lexical_weight=1.5,
+        semantic_weight=0.5,
+        citation_beta=0.2,
+        version_gamma=0.1,
+    )
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [1.0, 0.0, 0.0, 0.0],
+    )
+    try:
+        via_search = engine.search("alignment", limit=5, config=cfg)
+        lex_hits = engine.lexical.search(
+            "alignment", limit=None, apply_popularity=False, config=cfg.lexical
+        )
+        sem_hits = engine.rank_semantic(
+            "alignment", limit=None, min_similarity=-math.inf
+        )
+        via_fuse = sh_embeddings.fuse_rrf(lex_hits, sem_hits, config=cfg, limit=5)
+    finally:
+        engine.close()
+
+    got = [(h.cvmfs_id, round(h.score, 6)) for h in via_fuse]
+    expect = [(h.cvmfs_id, round(h.score, 6)) for h in via_search]
+    assert got == expect
+    assert engine.config == sh_embeddings.HybridConfig()
+
+
+def test_not_fuse_rrf_returns_hits_below_min_similarity(tmp_path: Path) -> None:
+    vec_db = _write_vector_db(tmp_path)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=vec_db,
+        embed_fn=lambda _: [0.0, 0.0, 1.0, 0.0],
+    )
+    try:
+        sem_hits = engine.rank_semantic(
+            "zzznonexistent", limit=None, min_similarity=-math.inf
+        )
+        got = sh_embeddings.fuse_rrf([], sem_hits, limit=5)
+    finally:
+        engine.close()
+
+    assert len(sem_hits) == 3
+    assert got == []
+
+
+def test_hybrid_embed_query_respects_use_query_embed_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[str] = []
+
+    class FakeTextEmbedding:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def query_embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(f"query_embed:{texts[0]}")
+            return [[1.0, 0.0, 0.0, 0.0]]
+
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            calls.append(f"embed:{texts[0]}")
+            return [[0.0, 1.0, 0.0, 0.0]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "fastembed",
+        types.SimpleNamespace(TextEmbedding=FakeTextEmbedding),
+    )
+    monkeypatch.setenv("SHELLEY_MODEL_CACHE_DIR", str(tmp_path))
+
+    cfg = sh_embeddings.HybridConfig(use_query_embed=False)
+    engine = sh_embeddings.HybridSearchEngine(
+        db_path=tmp_path / "unused.db", config=cfg
+    )
+    got_vec = engine._embed_query("align rnaseq reads")
+    assert got_vec == [0.0, 1.0, 0.0, 0.0]
+    assert calls == ["embed:align rnaseq reads"]
