@@ -101,13 +101,17 @@ uv run python shelley/scripts/assess_coverage.py index
 
 ## Regenerate `search_index.db`
 
-`shelley/data/search_index.db` is built 100% locally from `rsec_meta.json.gz` and `galaxy_singularity_cache.json.gz` (no network required). Rebuild it after regenerating either upstream cache:
+`shelley/data/search_index.db` is built locally from `rsec_meta.json.gz` and `galaxy_singularity_cache.json.gz`. Rebuild it after regenerating either upstream cache:
 
 ```bash
+# Lexical-only index (no network required; embeddings are NULL unless shelley[embeddings] is installed):
 uv run shelley-build-index
+
+# Full index with precomputed BAAI/bge-small-en-v1.5 vectors (uses cached ONNX weights or downloads them on first run):
+uv run --extra embeddings shelley-build-index --require-embeddings
 ```
 
-In `.github/workflows/refresh-data.yml`, `search_index.db` is rebuilt only when `compare_data.py` reports `changed=true` on `rsec_meta.json.gz` or `galaxy_singularity_cache.json.gz`, avoiding unnecessary binary SQLite diffs.
+In `.github/workflows/refresh-data.yml`, `search_index.db` is rebuilt with `--require-embeddings` only when `compare_data.py` reports `changed=true` on `rsec_meta.json.gz` or `galaxy_singularity_cache.json.gz`, avoiding unnecessary binary SQLite diffs.
 
 ## Check per-tool field coverage for regression tools
 
