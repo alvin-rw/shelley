@@ -49,6 +49,7 @@ dev = [
 shelley = "shelley.client.cli:main"
 shelley-build-rsec = "shelley.scripts.build_rsec_meta:main"
 shelley-build-galaxy = "shelley.scripts.build_galaxy_cache:main"
+shelley-build-index = "shelley.scripts.build_search_index:main"
 
 [project.urls]
 Homepage = "https://github.com/Sydney-Informatics-Hub/shelley"
@@ -56,6 +57,11 @@ Documentation = "https://github.com/Sydney-Informatics-Hub/shelley/tree/main/doc
 "Bug Reports" = "https://github.com/Sydney-Informatics-Hub/shelley/issues"
 Source = "https://github.com/Sydney-Informatics-Hub/shelley"
 Changelog = "https://github.com/Sydney-Informatics-Hub/shelley/blob/main/CHANGELOG.md"
+
+[tool.uv]
+# Vulnerabilities flagged by Wiz (2026-Dec). Indirect dependencies so applies to uv.lock only,
+# not to end-user `uv tool install`.
+constraint-dependencies = ["msgpack>=1.2.4", "platformdirs>=4.14.0"]
 
 [tool.uv.sources]
 container-guts = { git = "https://github.com/Sydney-Informatics-Hub/guts.git", branch = "singularity" }
@@ -100,3 +106,7 @@ python_version = "3.11"
 warn_return_any = true
 warn_unused_configs = true
 disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["fastembed", "fastembed.*", "numpy", "numpy.*"]
+ignore_missing_imports = true
